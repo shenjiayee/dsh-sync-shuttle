@@ -45,6 +45,9 @@ window.__ModuleLoader__.load({
       baiduAuthPoll: 'baidu.authPoll',
       baiduAuthClear: 'baidu.authClear',
       baiduTokenStatus: 'baidu.tokenStatus',
+      // 运行期切换存储后端
+      storageSwitch: 'storage.switch',
+      storageStatus: 'storage.status',
     };
 
     const S = {
@@ -1001,6 +1004,135 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * 存储后端切换卡片。
+     *
+     * ⚠️ 只换后端，**不迁移数据**。切换后旧后端的数据还在原处，
+     *    但新后端是空的——必须显式告知，否则用户会以为数据丢了。
+     */
+    function StorageCard({ status, call, onSwitched }) {
+      const cur = status?.storageKind || 'qqmail';
+      const kinds = status?.storageKinds || [
+        { id: 'qqmail', label: 'QQ 邮箱（IMAP）' },
+        { id: 'baidupan', label: '百度网盘（官方 API）' },
+      ];
+      const [pick_, setPick] = useState(cur);
+      const [appName, setAppName] = useState(status?.baidu?.appName || '');
+      const [msg, setMsg] = useState(null);
+      const [busy, setBusy] = useState(false);
+
+      useEffect(() => {
+        setPick(cur);
+        setAppName(status?.baidu?.appName || '');
+      }, [cur, status?.baidu?.appName]);
+
+      const changed = pick_ !== cur;
+      const needAppName = pick_ === 'baidupan' && !appName.trim();
+
+      const doSwitch = useCallback(async () => {
+        setBusy(true);
+        setMsg(null);
+        const r = await call(EP.storageSwitch, {
+          storageKind: pick_,
+          baiduAppName: appName.trim(),
+        });
+        setBusy(false);
+        if (!r.ok) {
+          setMsg({ ok: false, text: r.text });
+          return;
+        }
+        setMsg({ ok: true, text: r.value?.note || '已切换' });
+        onSwitched?.();
+      }, [appName, call, onSwitched, pick_]);
+
+      // 各后端的就绪状态：切换前先看红绿，避免切到没配好的后端
+      const qqReady = Boolean(status?.qqmail?.configured);
+      const bdReady = Boolean(status?.baidupan?.hasCredentials);
+
+      return h(
+        'div',
+        { style: S.card },
+        h('h2', { style: S.h2 }, '存储后端'),
+
+        h(
+          'div',
+          { style: { display: 'flex', gap: '8px', flexWrap: 'wrap', marginBottom: '12px' } },
+          kinds.map((k) =>
+            h(
+              'button',
+              {
+                key: k.id,
+                style: pick_ === k.id ? S.btnPrimary : S.btn,
+                onClick: () => setPick(k.id),
+                title:
+                  k.id === 'qqmail'
+                    ? qqReady ? '已配置' : '未配置凭据'
+                    : bdReady ? '已授权' : '未授权',
+              },
+              `${k.label}${k.id === cur ? '（当前）' : ''}`,
+            ),
+          ),
+        ),
+
+        // 选百度时要求填应用名
+        pick_ === 'baidupan'
+          ? h(
+              'div',
+              { style: S.row },
+              h('span', { style: S.label }, '应用名称'),
+              h('input', {
+                style: S.input,
+                value: appName,
+                onChange: (e) => setAppName(e.target.value),
+                placeholder: '你在百度开放平台创建应用时填的名字，例如 SyncShuttle',
+              }),
+            )
+          : null,
+
+        // 当前后端 vs 待切换后端的数据说明
+        changed
+          ? h(
+              'div',
+              { style: { ...S.note, marginBottom: '8px', color: 'var(--dsw-alias-label-warning, #b8860b)' } },
+              `即将从「${kinds.find((k) => k.id === cur)?.label || cur}」切到「${
+                kinds.find((k) => k.id === pick_)?.label || pick_
+              }」。` +
+                '切换不会删除旧后端的数据，但新后端是空的——需要在新后端重新上传一次才能看到项目。',
+            )
+          : h(
+              'div',
+              { style: { ...S.note, marginBottom: '8px' } },
+              `当前后端：${kinds.find((k) => k.id === cur)?.label || cur}` +
+                (status?.storageInfo?.volumeBytes
+                  ? `，分卷 ${Math.round(status.storageInfo.volumeBytes / 1024 / 1024)} MiB`
+                  : ''),
+            ),
+
+        h(
+          'div',
+          { style: { display: 'flex', gap: '8px', flexWrap: 'wrap' } },
+          h(
+            'button',
+            {
+              style: busy || !changed || needAppName ? { ...S.btn, opacity: 0.5 } : S.btnPrimary,
+              disabled: busy || !changed || needAppName,
+              onClick: doSwitch,
+            },
+            busy ? '切换中…' : changed ? '切换到此后端' : '已是当前后端',
+          ),
+        ),
+
+        msg ? h('div', { style: msg.ok ? S.ok : S.err, marginTop: '8px' }, msg.text) : null,
+
+        h(
+          'div',
+          { style: { ...S.note, marginTop: '10px' } },
+          '切换立即生效，不需要重启 DSH。选择会保存在本机 runtime-override.json，' +
+            '重启后仍然记得（优先级高于 profile 的 cordis.patch.yml）。',
+        ),
+      );
+    }
+
+    /**
      * 百度网盘授权卡片（设备码模式）。
      *
      * 流程：点「开始授权」→ 后端申请设备码 → 界面展示用户码
@@ -1204,6 +1336,14 @@ window.__ModuleLoader__.load({
       return h(
         'div',
         null,
+        // ① 存储后端切换（放最上面：它是「用哪个后端」的总开关）
+        h(StorageCard, {
+          status,
+          call,
+          onSwitched: () => onTest?.('refresh'),
+        }),
+
+        // ② 该后端的连接/授权方式
         isBaidu
           ? h(BaiduAuthCard, {
               status,

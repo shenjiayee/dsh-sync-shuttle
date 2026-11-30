@@ -272,6 +272,26 @@ try {
     bPoll.status === 200 && (bPoll.json?.result?.ok === true || bPoll.json?.result?.error?.code),
     preview(bPoll.json?.result, 200));
 
+  // ---- 存储后端切换：只验校验分支，不真的切（切了会影响后续断言）
+  const ss = await call('storage.status');
+  check('storage.status 返回当前后端', typeof ss.json?.result?.value?.current === 'string',
+    preview(ss.json?.result?.value, 200));
+  check('storage.status 列出可选后端',
+    Array.isArray(ss.json?.result?.value?.kinds) && ss.json.result.value.kinds.length >= 2,
+    preview(ss.json?.result?.value?.kinds, 200));
+
+  const swBad = await call('storage.switch', { storageKind: 'not-a-real-backend' });
+  check('storage.switch 拒绝未知后端',
+    swBad.status === 200 && swBad.json?.result?.error?.code === 'INVALID',
+    preview(swBad.json?.result, 160));
+
+  const swSame = await call('storage.switch', {
+    storageKind: ss.json?.result?.value?.current || 'qqmail',
+  });
+  check('storage.switch 切到当前后端是幂等的',
+    swSame.status === 200 && swSame.json?.result?.ok === true,
+    preview(swSame.json?.result, 160));
+
   // ---- settings.get 必须把真正生效的开关暴露出来
   // 注意：encryptByDefault / sevenZipPath / compression 已随 A3 方案移除
   //（改用内置 ZIP、不再支持加密），所以这里断言它们**不该再出现**。
