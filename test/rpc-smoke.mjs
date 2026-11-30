@@ -126,6 +126,30 @@ try {
   check('settings.get hasToken 是布尔', typeof settingsValue.hasToken === 'boolean', String(settingsValue.hasToken));
   check('settings.get 无明文授权码字段', !('token' in settingsValue) && !('pass' in settingsValue));
 
+  // ---- settings.get 的 sources：每个配置项的来源（override / patch / default）
+  // 界面用它给每个参数打 tooltip，标清楚「这个值能在这页改吗、改了要不要重启」。
+  const sourcesValue = sg.json?.result?.value?.sources || {};
+  check('settings.get 带 sources', sourcesValue && typeof sourcesValue === 'object', JSON.stringify(Object.keys(sourcesValue)).slice(0, 200));
+  check(
+    'sources 覆盖 storageKind',
+    ['override', 'patch', 'default'].includes(sourcesValue.storageKind),
+    String(sourcesValue.storageKind),
+  );
+  check(
+    'sources 的每个值都是三态之一',
+    Object.values(sourcesValue).every((x) => ['override', 'patch', 'default'].includes(x)),
+    JSON.stringify(sourcesValue),
+  );
+  // patchKeys 与 sources 必须自洽：标为 patch 的键，必须真的出现在 patchKeys 里
+  const patchKeysValue = sg.json?.result?.value?.patchKeys || [];
+  check(
+    'sources 标为 patch 的键都在 patchKeys 里',
+    Object.entries(sourcesValue)
+      .filter(([, v]) => v === 'patch')
+      .every(([k]) => patchKeysValue.includes(k)),
+    JSON.stringify(patchKeysValue),
+  );
+
   // ---- projects.list
   const pl = await call('projects.list');
   check('projects.list ok', pl.json?.result?.ok === true, preview(pl.json?.result, 200));

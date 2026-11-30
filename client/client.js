@@ -123,6 +123,24 @@ window.__ModuleLoader__.load({
         cursor: 'pointer',
       },
       note: { color: 'var(--dsw-alias-label-tertiary, #86909c)', fontSize: '12px' },
+      // 参数卡片内的分组小标题（通用 / 分卷 / 后端专属）
+      groupTitle: {
+        fontSize: '12px',
+        fontWeight: 600,
+        color: 'var(--dsw-alias-label-tertiary, #86909c)',
+        margin: '14px 0 6px',
+        paddingBottom: '4px',
+        borderBottom: '1px solid var(--dsw-alias-border-l2, #f0f1f4)',
+      },
+      // 「来源」小标注：跟在参数值后面，鼠标悬停才出气泡说明。
+      // 用虚线底边暗示「这里可以悬停」，不占额外宽度。
+      srcBadge: {
+        fontSize: '11px',
+        color: 'var(--dsw-alias-label-tertiary, #86909c)',
+        borderBottom: '1px dashed var(--dsw-alias-border-l2, #d0d3d9)',
+        cursor: 'help',
+        whiteSpace: 'nowrap',
+      },
       err: { color: 'var(--dsw-alias-state-error-primary, #f53f3f)', fontSize: '12px', whiteSpace: 'pre-wrap' },
       ok: { color: 'var(--dsw-alias-brand-primary, #165dff)', fontSize: '12px' },
       chip: {
@@ -294,6 +312,62 @@ window.__ModuleLoader__.load({
         i += 1;
       }
       return `${x.toFixed(x >= 100 ? 0 : x >= 10 ? 1 : 2)} ${units[i]}`;
+    }
+
+    /**
+     * 配置项来源 → 一句人话 + 可信度等级。
+     * 用于「运行参数」卡片每行的小气泡（title 属性，鼠标悬停显示）。
+     *
+     * 为什么需要标注：卡片上的值来自三个不同的地方，
+     * 用户看不出哪项能在这页改、哪项改了要重启。不标就会误以为全能改。
+     */
+    const SOURCE_INFO = {
+      override: {
+        badge: '运行时覆盖',
+        trust: 'doubtful',
+        text: '你在这页改过，存在 runtime-override.json，立即生效（不用重启）。',
+      },
+      patch: {
+        badge: '配置文件',
+        trust: 'ok',
+        text: '来自 cordis.patch.yml，改完需要重启 DSH 才生效。',
+      },
+      default: {
+        badge: '代码默认值',
+        trust: 'doubtful',
+        text: '你从未配置过，这是代码里的兜底值，不是服务端的真实情况。',
+      },
+      adapter: {
+        badge: '实际生效',
+        trust: 'trusted',
+        text: '直接从当前存储适配器读到的真实值，本次传输就按这个执行。',
+      },
+    };
+
+    /**
+     * 一行「标签 + 值」，右侧可带来源小括号，悬停出气泡。
+     *
+     * @param label  左侧标签
+     * @param value  右侧展示值
+     * @param source 来源键（override/patch/default/adapter），省略则不加标注
+     * @param extra  额外说明，会拼进气泡
+     */
+    function ParamRow({ label, value, source, extra }) {
+      const info = source ? SOURCE_INFO[source] : null;
+      const tip = info ? `${info.badge}：${info.text}${extra ? `\n${extra}` : ''}` : extra || '';
+      const badgeStyle =
+        info && info.trust === 'trusted'
+          ? { ...S.srcBadge, color: 'var(--dsw-alias-state-success-primary, #00b42a)' }
+          : info && info.trust === 'ok'
+            ? { ...S.srcBadge, color: 'var(--dsw-alias-brand-primary, #165dff)' }
+            : S.srcBadge;
+      return h(
+        'div',
+        { style: S.row, title: tip },
+        h('span', { style: S.label }, label),
+        h('span', { style: { fontSize: '13px', wordBreak: 'break-all' } }, value),
+        info ? h('span', { style: badgeStyle }, info.badge) : null,
+      );
     }
 
     function fmtTime(iso) {
@@ -1189,9 +1263,11 @@ window.__ModuleLoader__.load({
         onSwitched?.();
       }, [appName, call, onSwitched, pick_]);
 
-      // 各后端的就绪状态：切换前先看红绿，避免切到没配好的后端
+      // 各后端的就绪状态：切换前先看红绿，避免切到没配好的后端。
+      // 键名是 baidu（status.get 的返回），不是 baidupan —— 后者只存在于 storage.status 里，
+      // 写错会导致这里恒为 false，百度按钮永远显示「未授权」。
       const qqReady = Boolean(status?.qqmail?.configured);
-      const bdReady = Boolean(status?.baidupan?.hasCredentials);
+      const bdReady = Boolean(status?.baidu?.hasCredentials);
 
       return h(
         'div',
@@ -1476,18 +1552,186 @@ window.__ModuleLoader__.load({
       );
     }
 
-    function SettingsTab({ settings, onSave, onTest, status, call }) {
+    function SettingsTab({ settings, sources, onSave, onTest, status, call }) {
       const [account, setAccount] = useState('');
       const [token, setToken] = useState('');
       const [msg, setMsg] = useState(null);
       const [testing, setTesting] = useState(false);
       const [backups, setBackups] = useState(null);
+      // B 方案：进设置页时才拉一次百度运行时详情（会顺带一次 /api/quota）。
+      // 不放进全局 refresh()，否则每次轮询都会多打一次配额请求。
+      const [baiduDetail, setBaiduDetail] = useState(null);
 
       // 存储后端决定「连接方式」卡片：
       //   qqmail   → 邮箱地址 + 授权码（下面这段原样保留）
       //   baidupan → OAuth 授权（设备码）
       const kind = status?.storageKind || settings?.storageKind || 'qqmail';
       const isBaidu = kind === 'baidupan';
+
+      // 百度运行时详情：只在当前后端是百度时拉一次
+      useEffect(() => {
+        if (!isBaidu) {
+          setBaiduDetail(null);
+          return undefined;
+        }
+        let alive = true;
+        call(EP.baiduTokenStatus)
+          .then((r) => {
+            if (!alive) return;
+            if (r?.ok && r.value?.applicable) setBaiduDetail(r.value);
+            else setBaiduDetail(null);
+          })
+          .catch(() => {
+            if (alive) setBaiduDetail(null);
+          });
+        return () => {
+          alive = false;
+        };
+      }, [isBaidu, call]);
+
+      // 百度账号类型：0 普通 / 1 会员 / 2 超级会员
+      const VIP_LABEL = { 0: '普通用户', 1: '会员', 2: '超级会员（SVIP）' };
+
+      /**
+       * 「运行参数」按三段渲染：通用 / 分卷 / 后端专属。
+       *
+       * 为什么分三段而不是按数据来源分：这三段各自回答一个不同的问题
+       * —— 「归档怎么做」「切多大」「这个后端有什么特别的」。
+       * 来源（override/patch/default）是次要信息，放进 tooltip 就够了，
+       * 混进分组反而让同一件事被拆到两处。
+       */
+      function RenderParams() {
+        const src = sources || {};
+        const info = status?.storageInfo || null;
+        const bd = baiduDetail || null;
+        const bdDetail = bd?.detail || null;
+
+        // 分卷大小以 adapter 的实测值为准：settings.volumeBytes 只是兜底，
+        // 正常路径下真正决定切分的是 adapter.volumeBytes。
+        const volBytes = Number(info?.volumeBytes) || Number(settings.volumeBytes) || 0;
+        const volMiB = volBytes ? Math.round(volBytes / (1024 * 1024)) : settings.volumeMiB;
+        const volSource = Number(info?.volumeBytes) ? 'adapter' : 'default';
+        const maxObj = info?.maxObjectBytes;
+
+        // token 剩余：优先用 ping 拿到的服务器校准值，其次用本地存的 expiresAt
+        let tokenText = null;
+        const tk = bdDetail?.token;
+        if (tk) {
+          if (tk.ok && Number.isFinite(tk.remainSec)) {
+            const d = Math.floor(tk.remainSec / 86400);
+            const hh = Math.floor((tk.remainSec % 86400) / 3600);
+            tokenText = `剩余 ${d > 0 ? `${d} 天 ` : ''}${hh} 小时${tk.refreshed ? '（本次已刷新）' : ''}`;
+          } else if (tk.expired) {
+            tokenText = '已失效，将尝试刷新';
+          } else {
+            tokenText = '状态未知（' + (tk.reason || '查询失败') + '）';
+          }
+        } else if (Number(settings?.baidu?.expiresAt) > 0) {
+          const ms = Number(settings.baidu.expiresAt) - Date.now();
+          tokenText = ms > 0 ? `剩余约 ${Math.floor(ms / 86400000)} 天` : '已过期';
+        }
+
+        return h(
+          'div',
+          null,
+          // ① 通用：与后端无关，改哪都一样
+          h('div', { style: S.groupTitle }, '通用'),
+          h(ParamRow, { label: '归档格式', value: 'ZIP（内置 zip.js，无需 7-Zip）' }),
+          h(ParamRow, { label: '分卷命名', value: '<版本>.001 / .002 / …' }),
+          h(ParamRow, {
+            label: '数据目录',
+            value: settings.dataDir,
+            extra: '本机存放临时分卷与下载缓存的位置，不参与同步。',
+          }),
+          h(ParamRow, {
+            label: '锁租期',
+            value: `${Math.round(Number(settings.lockTtlMs) / 1000)} 秒`,
+            source: src.lockTtlMs,
+            extra: '超时未续期才认为对方已退出；判断依据是服务器时钟，不是本机时钟。',
+          }),
+          h(ParamRow, {
+            label: '锁心跳',
+            value: `${Math.round(Number(settings.lockHeartbeatMs) / 1000)} 秒`,
+            source: src.lockHeartbeatMs,
+            extra: '传输过程中每隔这么久续期一次。',
+          }),
+
+          // ② 分卷：这两个值都来自 adapter，是本次传输真正在用的数
+          h('div', { style: S.groupTitle }, '分卷'),
+          h(ParamRow, {
+            label: '分卷大小',
+            value: `${volMiB} MiB`,
+            source: volSource,
+            extra: volSource === 'adapter'
+              ? '当前存储适配器声明的值，本次传输就按它切。'
+              : '未能从适配器读到，回落为配置里的兜底值。',
+          }),
+          h(ParamRow, {
+            label: '单文件上限',
+            value: maxObj === null || maxObj === undefined ? '不限' : fmtBytes(maxObj),
+            source: info ? 'adapter' : undefined,
+            extra: '后端对单个对象的硬限制；分卷大小通常远小于它，所以不会触发。',
+          }),
+
+          // ③ 后端专属：只显示当前后端相关的项，避免无关信息干扰
+          h('div', { style: S.groupTitle }, isBaidu ? '百度网盘' : 'QQ 邮箱'),
+          isBaidu
+            ? h(
+                'div',
+                null,
+                h(ParamRow, {
+                  label: '应用名称',
+                  value: settings.baiduAppName || '（未设置）',
+                  source: src.baiduAppName,
+                  extra: '第三方应用在网盘里只能有一个目录，路径由它决定。',
+                }),
+                h(ParamRow, {
+                  label: '应用目录',
+                  value: bdDetail?.appRoot || (settings.baiduAppName ? `/apps/${settings.baiduAppName}` : '（未创建）'),
+                  source: bdDetail?.appRoot ? 'adapter' : undefined,
+                  extra: '首次写入时才真正创建，之前不存在是正常的。',
+                }),
+                h(ParamRow, {
+                  label: '账号类型',
+                  value: Number.isFinite(bdDetail?.vipType)
+                    ? VIP_LABEL[bdDetail.vipType] || `未知（${bdDetail.vipType}）`
+                    : bd?.pingOk === false
+                      ? '读取失败'
+                      : '读取中…',
+                  source: bdDetail ? 'adapter' : undefined,
+                  extra: '只影响单块大小与单文件上限，不影响能否使用。',
+                }),
+                h(ParamRow, {
+                  label: '单块大小',
+                  value: bdDetail?.blockBytes ? fmtBytes(bdDetail.blockBytes) : '—',
+                  source: bdDetail?.blockBytes ? 'adapter' : undefined,
+                  extra: '上传分片单位。超级会员更大，同样的文件请求数会少很多。',
+                }),
+                h(ParamRow, {
+                  label: '授权令牌',
+                  value: tokenText || '—',
+                  source: tk ? 'adapter' : undefined,
+                  extra: '有效期内不必重新授权；临近过期会自动续期一次。',
+                }),
+              )
+            : h(
+                'div',
+                null,
+                h(ParamRow, {
+                  label: 'IMAP 服务器',
+                  value: `${settings.imapHost}:${settings.imapPort}`,
+                  source: src.imapHost || src.imapPort,
+                  extra: '由预设 imapHost / imapPort 决定。',
+                }),
+                h(ParamRow, {
+                  label: '容量基线',
+                  value: fmtBytes(settings.capacityBytes),
+                  source: src.capacityBytes,
+                  extra: '邮箱不提供 QUOTA 接口，这个数是手填的基线，不是服务端上限。',
+                }),
+              ),
+        );
+      }
 
       return h(
         'div',
@@ -1571,19 +1815,14 @@ window.__ModuleLoader__.load({
           'div',
           { style: S.card },
           h('h2', { style: S.h2 }, '运行参数（只读）'),
-          settings
-            ? h(
-                'div',
-                null,
-                h('div', { style: S.row }, h('span', { style: S.label }, 'IMAP'), h('span', { style: { fontSize: '13px' } }, `${settings.imapHost}:${settings.imapPort}`)),
-                h('div', { style: S.row }, h('span', { style: S.label }, '分卷大小'), h('span', { style: { fontSize: '13px' } }, `${settings.volumeMiB} MiB`)),
-                h('div', { style: S.row }, h('span', { style: S.label }, '归档格式'), h('span', { style: { fontSize: '13px' } }, 'ZIP（内置，无需安装 7-Zip）')),
-                h('div', { style: S.row }, h('span', { style: S.label }, '分卷命名'), h('span', { style: { fontSize: '13px' } }, '<版本>.001 / .002 / …')),
-                h('div', { style: S.row }, h('span', { style: S.label }, '数据目录'), h('span', { style: { fontSize: '13px' } }, settings.dataDir)),
-                h('div', { style: S.row }, h('span', { style: S.label }, '锁租期'), h('span', { style: { fontSize: '13px' } }, `${Math.round(settings.lockTtlMs / 1000)} 秒`)),
-              )
-            : h('div', { style: S.note }, '加载中…'),
-          h('div', { style: { ...S.note, marginTop: '8px' } }, '这些值来自 profile 的 cordis.patch.yml，改配置后重启 DSH 生效。'),
+          settings ? RenderParams() : h('div', { style: S.note }, '加载中…'),
+          h(
+            'div',
+            { style: { ...S.note, marginTop: '10px' } },
+            '悬停带虚线的标注可看该项来自哪一层、可信度如何。' +
+              '通用项与后端配置取自 cordis.patch.yml（改完需重启 DSH）；' +
+              '存储后端与应用名取自运行时覆盖 runtime-override.json（在这页改立即生效）。',
+          ),
         ),
 
         h(
@@ -1685,6 +1924,8 @@ window.__ModuleLoader__.load({
       const [lock, setLock] = useState(null);
       const [list, setList] = useState(null);
       const [settings, setSettings] = useState(null);
+      // 每个配置项来自哪一层（override / patch / default），只用于 tooltip 标注
+      const [sources, setSources] = useState({});
       const [job, setJob] = useState(null);
       const [busy, setBusy] = useState(false);
       const pollRef = useRef(null);
@@ -1711,7 +1952,10 @@ window.__ModuleLoader__.load({
         const ls = await call(EP.projectsList);
         if (ls.ok) setList(ls.value);
         const se = await call(EP.settings);
-        if (se.ok) setSettings(se.value.settings);
+        if (se.ok) {
+          setSettings(se.value.settings);
+          setSources(se.value.sources || {});
+        }
         setBusy(false);
       }, [call]);
 
@@ -1962,7 +2206,7 @@ window.__ModuleLoader__.load({
             })
           : null,
         tab === 'logs' ? h(LogsTab, { onLoad: onLoadLogs, status }) : null,
-        tab === 'settings' ? h(SettingsTab, { settings, onSave: onSaveCreds, onTest, status, call }) : null,
+        tab === 'settings' ? h(SettingsTab, { settings, sources, onSave: onSaveCreds, onTest, status, call }) : null,
       );
     }
 

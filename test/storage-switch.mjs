@@ -12,7 +12,7 @@ import { pathToFileURL } from 'node:url';
 
 const LIB = path.resolve('lib').replace(/\\/g, '/');
 const imp = (p) => import(pathToFileURL(`${LIB}/${p}`).href);
-const { createSettings } = await imp('settings.js');
+const { createSettings, KNOWN_CONFIG_KEYS } = await imp('settings.js');
 
 let pass = 0;
 let fail = 0;
@@ -146,6 +146,47 @@ console.log('\n=== 6. 损坏文件容错 ===');
   }
   check('损坏的覆盖文件不抛错', threw === null, threw?.message);
   check('损坏时回落 patch 值', s?.snapshot().storageKind === 'qqmail', s?.snapshot().storageKind);
+}
+
+// ── 7. sources()：标注每个配置项的来源（界面 tooltip 依据）
+//
+// sources() 与 pick() 必须自洽：一旦两边分叉，界面就会出现
+// 「tooltip 说 default、实际却是 override」的错，比不标更糟。
+console.log('\n=== 7. 配置来源标注 sources() ===');
+{
+  const dir = mkDataDir('sources');
+  const s = createSettings({ dataDir: dir, storageKind: 'qqmail', imapHost: 'imap.patch.local' },
+    { env: { DSH_HOME: dir } });
+
+  check('未设置时 storageKind 来源是 patch', s.sources().storageKind === 'patch',
+    s.sources().storageKind);
+  check('未出现的键来源是 default', s.sources().capacityBytes === 'default',
+    s.sources().capacityBytes);
+  check('sources 覆盖全部已知键',
+    Object.keys(s.sources()).length === KNOWN_CONFIG_KEYS.length,
+    `${Object.keys(s.sources()).length} vs ${KNOWN_CONFIG_KEYS.length}`);
+
+  s.setRuntimeOverride({ storageKind: 'baidupan' });
+  check('覆盖后来源变成 override', s.sources().storageKind === 'override',
+    s.sources().storageKind);
+  check('未覆盖的键保持 patch', s.sources().imapHost === 'patch', s.sources().imapHost);
+
+  // 自洽性：标为 patch 的键必须在 patchKeys() 里，标为 override 的必须在 override 里
+  const src = s.sources();
+  const pk = s.patchKeys();
+  const ov = s.runtimeOverride();
+  const patchOk = Object.entries(src).filter(([, v]) => v === 'patch').every(([k]) => pk.includes(k));
+  const ovOk = Object.entries(src).filter(([, v]) => v === 'override').every(([k]) => k in ov);
+  check('sources 与 patchKeys 自洽', patchOk, `${JSON.stringify(src)} vs ${JSON.stringify(pk)}`);
+  check('sources 与 runtimeOverride 自洽', ovOk, `${JSON.stringify(src)} vs ${JSON.stringify(ov)}`);
+
+  // 只查指定键
+  check('sources 可只查指定键',
+    JSON.stringify(Object.keys(s.sources(['readOnly']))) === '["readOnly"]',
+    JSON.stringify(Object.keys(s.sources(['readOnly']))));
+
+  s.setRuntimeOverride({ storageKind: '' });
+  check('清空覆盖后来源回落 patch', s.sources().storageKind === 'patch', s.sources().storageKind);
 }
 
 cleanup();
