@@ -261,10 +261,18 @@ try {
   const bStatus = await call('baidu.tokenStatus');
   check('baidu.tokenStatus 可调用', bStatus.status === 200 && bStatus.json?.result?.ok === true,
     preview(bStatus.json?.result, 160));
-  // 当前 storageKind=qqmail 时应返回 applicable:false（不该白跑一次网盘 ping）
-  check('baidu.tokenStatus 在非百度后端时 applicable=false',
-    bStatus.json?.result?.value?.applicable === false,
-    preview(bStatus.json?.result?.value, 160));
+  // applicable 取决于当前 storageKind —— 不能写死哪一个，否则环境一变就误报。
+  // 断言的是「两者一致」：是百度后端才 applicable，不是就不 applicable。
+  {
+    const curKind = settingsValue?.storageKind || 'qqmail';
+    const stVal = bStatus.json?.result?.value || {};
+    const expectApplicable = curKind === 'baidupan';
+    check(
+      `baidu.tokenStatus 的 applicable 与 storageKind 一致（当前 ${curKind}）`,
+      stVal.applicable === expectApplicable,
+      preview({ curKind, applicable: stVal.applicable }, 160),
+    );
+  }
 
   const bPoll = await call('baidu.authPoll', { deviceCode: 'NOT-A-REAL-CODE' });
   // 会话表里没有这个 code → 应明确报「已失效」而不是崩

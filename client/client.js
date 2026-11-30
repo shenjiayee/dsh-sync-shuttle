@@ -45,6 +45,8 @@ window.__ModuleLoader__.load({
       baiduAuthPoll: 'baidu.authPoll',
       baiduAuthClear: 'baidu.authClear',
       baiduTokenStatus: 'baidu.tokenStatus',
+      baiduSaveApp: 'baidu.saveApp',
+      baiduAppStatus: 'baidu.appStatus',
       // 运行期切换存储后端
       storageSwitch: 'storage.switch',
       storageStatus: 'storage.status',
@@ -1004,6 +1006,126 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * AppKey / SecretKey 填写卡片。
+     *
+     * 存到本机 credentials.json（600），不是环境变量——原因见后端
+     * baidu.saveApp 的注释：process.env 改动不持久，setx 要重启且进注册表明文。
+     *
+     * 安全：SecretKey 只以 password 输入框呈现，保存后不再回显；
+     * 状态里只显示 AppKey 尾 4 位供用户确认，SecretKey 连尾号都不显示。
+     */
+    function AppKeyForm({ status, call, onSaved }) {
+      const [appKey, setAppKey] = useState('');
+      const [appSecret, setAppSecret] = useState('');
+      const [msg, setMsg] = useState(null);
+      const [busy, setBusy] = useState(false);
+      const [appStatus, setAppStatus] = useState(null);
+
+      const loadStatus = useCallback(async () => {
+        const r = await call(EP.baiduAppStatus);
+        if (r.ok) setAppStatus(r.value);
+      }, [call]);
+
+      useEffect(() => {
+        loadStatus();
+      }, [loadStatus]);
+
+      const save = useCallback(async () => {
+        setBusy(true);
+        setMsg(null);
+        const r = await call(EP.baiduSaveApp, {
+          appKey: appKey.trim(),
+          appSecret: appSecret.trim(),
+        });
+        setBusy(false);
+        if (!r.ok) {
+          setMsg({ ok: false, text: r.text });
+          return;
+        }
+        setMsg({ ok: true, text: r.value?.message || '已保存' });
+        // 保存后立刻清空输入框（SecretKey 不该留在内存/DOM 里）
+        setAppKey('');
+        setAppSecret('');
+        await loadStatus();
+        onSaved?.();
+      }, [appKey, appSecret, call, loadStatus, onSaved]);
+
+      const ready = Boolean(appStatus?.hasAppKey && appStatus?.hasAppSecret);
+      const src = appStatus?.source;
+
+      return h(
+        'div',
+        { style: { marginBottom: '12px' } },
+
+        // 已配置时的状态提示
+        ready
+          ? h(
+              'div',
+              { style: { ...S.ok, marginBottom: '8px' } },
+              `AppKey / SecretKey 已配置（尾号 ${appStatus.appKeyTail}）` +
+                (src === 'env' ? '，来源：环境变量' : '，来源：本机 credentials.json'),
+            )
+          : h(
+              'div',
+              { style: { ...S.err, marginBottom: '8px' } },
+              '还没配置 AppKey / SecretKey，无法发起授权。',
+            ),
+
+        // 输入区（未配置时必填；已配置时可覆盖）
+        h(
+          'div',
+          { style: S.row },
+          h('span', { style: S.label }, 'AppKey'),
+          h('input', {
+            style: S.input,
+            value: appKey,
+            onChange: (e) => setAppKey(e.target.value),
+            placeholder: ready ? '留空 = 不修改' : '32 位字母数字',
+            autoComplete: 'off',
+            spellCheck: false,
+          }),
+        ),
+        h(
+          'div',
+          { style: S.row },
+          h('span', { style: S.label }, 'SecretKey'),
+          h('input', {
+            style: S.input,
+            type: 'password',
+            value: appSecret,
+            onChange: (e) => setAppSecret(e.target.value),
+            placeholder: ready ? '留空 = 不修改' : '32 位字母数字',
+            autoComplete: 'new-password',
+          }),
+        ),
+
+        h(
+          'div',
+          { style: { display: 'flex', gap: '8px', flexWrap: 'wrap' } },
+          h(
+            'button',
+            {
+              style: busy || !appKey.trim() || !appSecret.trim() ? { ...S.btn, opacity: 0.5 } : S.btnPrimary,
+              disabled: busy || !appKey.trim() || !appSecret.trim(),
+              onClick: save,
+            },
+            busy ? '保存中…' : '保存 AppKey',
+          ),
+        ),
+
+        msg ? h('div', { style: msg.ok ? S.ok : S.err, marginTop: '8px' }, msg.text) : null,
+
+        h(
+          'div',
+          { style: { ...S.note, marginTop: '8px' } },
+          '在百度网盘开放平台控制台 → 应用详情 → 「凭证」页复制 AppKey 与 SecretKey。' +
+            '只保存到本机 credentials.json（权限 600，不进配置、不进 git），不会写进环境变量——' +
+            '环境变量的改动在进程重启后就丢了，且 setx 会把凭据明文留在注册表里。',
+        ),
+      );
+    }
+
+    /**
      * 存储后端切换卡片。
      *
      * ⚠️ 只换后端，**不迁移数据**。切换后旧后端的数据还在原处，
@@ -1219,6 +1341,8 @@ window.__ModuleLoader__.load({
 
       const b = status?.baidu || {};
       const configured = b.hasCredentials;
+      // 没有 AppKey/SecretKey 就发不出授权请求 —— 按钮据此禁用
+      const appReady = Boolean(b.hasAppKey);
 
       return h(
         'div',
@@ -1235,11 +1359,20 @@ window.__ModuleLoader__.load({
             : '未授权。需要先在百度网盘开放平台创建应用，拿到 AppKey / SecretKey。',
         ),
 
+        // AppKey / SecretKey 配置区
+        // 顺序放在「开始授权」之前：没有 AppKey 根本发不出授权请求
+        h(AppKeyForm, { status, call, onSaved: onDone }),
+
         // 开始授权按钮
         phase === 'idle' || phase === 'error'
           ? h(
               'button',
-              { style: S.btnPrimary, onClick: start },
+              {
+                style: appReady ? S.btnPrimary : { ...S.btn, opacity: 0.5 },
+                disabled: !appReady,
+                onClick: start,
+                title: appReady ? '' : '先填 AppKey / SecretKey',
+              },
               configured ? '重新授权' : '开始授权',
             )
           : null,
