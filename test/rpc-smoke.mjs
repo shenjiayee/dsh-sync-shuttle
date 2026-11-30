@@ -3,6 +3,10 @@
 // 用的是真实邮箱（connection.test 会真连一次），其余端点不产生网络请求。
 import { pathToFileURL } from 'node:url';
 import { Readable } from 'node:stream';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const ROOT = (await import('./cred.mjs')).PLUGIN_ROOT.replace(/\\/g, '/');
 const mod = await import(pathToFileURL(`${ROOT}/lib/index.js`).href);
@@ -36,7 +40,8 @@ const preview = (value, max = 160) => {
 
 let handler = null;
 const ctx = {
-  env: { ...process.env, DSH_HOME: 'C:\\Users\\sjy\\.dsh' },
+  // 用 os.homedir() 而不是写死本机路径，换机器也能跑
+  env: { ...process.env, DSH_HOME: process.env.DSH_HOME || path.join(os.homedir(), '.dsh') },
   logger: { info() {}, warn() {}, error() {}, debug() {} },
   webServer: {
     register(options) {
@@ -120,6 +125,30 @@ try {
   check('settings.get 有 accountMasked', typeof settingsValue.accountMasked === 'string', settingsValue.accountMasked);
   check('settings.get hasToken 是布尔', typeof settingsValue.hasToken === 'boolean', String(settingsValue.hasToken));
   check('settings.get 无明文授权码字段', !('token' in settingsValue) && !('pass' in settingsValue));
+
+  // ---- settings.get 的 sources：每个配置项的来源（override / patch / default）
+  // 界面用它给每个参数打 tooltip，标清楚「这个值能在这页改吗、改了要不要重启」。
+  const sourcesValue = sg.json?.result?.value?.sources || {};
+  check('settings.get 带 sources', sourcesValue && typeof sourcesValue === 'object', JSON.stringify(Object.keys(sourcesValue)).slice(0, 200));
+  check(
+    'sources 覆盖 storageKind',
+    ['override', 'patch', 'default'].includes(sourcesValue.storageKind),
+    String(sourcesValue.storageKind),
+  );
+  check(
+    'sources 的每个值都是三态之一',
+    Object.values(sourcesValue).every((x) => ['override', 'patch', 'default'].includes(x)),
+    JSON.stringify(sourcesValue),
+  );
+  // patchKeys 与 sources 必须自洽：标为 patch 的键，必须真的出现在 patchKeys 里
+  const patchKeysValue = sg.json?.result?.value?.patchKeys || [];
+  check(
+    'sources 标为 patch 的键都在 patchKeys 里',
+    Object.entries(sourcesValue)
+      .filter(([, v]) => v === 'patch')
+      .every(([k]) => patchKeysValue.includes(k)),
+    JSON.stringify(patchKeysValue),
+  );
 
   // ---- projects.list
   const pl = await call('projects.list');
@@ -239,6 +268,61 @@ try {
 
   const logs = await call('logs.read', { days: 1 });
   check('logs.read 返回 logs 数组', Array.isArray(logs.json?.result?.value?.logs), preview(logs.json?.result, 120));
+
+  // ---- 百度 OAuth 端点：只读/幂等行为要能正常回包
+  // （这里不真的走授权流程——那需要人操作浏览器；只验证路由与错误分支）
+  const bClear = await call('baidu.authClear');
+  // authClear 会写 credentials.json。在受限沙箱下可能 EPERM，
+  // 那属于环境限制而非功能缺陷 —— 两种结果都接受，但必须是有意义的结果。
+  check(
+    'baidu.authClear 可调用（成功或明确的写失败）',
+    bClear.status === 200 &&
+      (bClear.json?.result?.ok === true ||
+        ['CLEAR_FAILED'].includes(bClear.json?.result?.error?.code)),
+    preview(bClear.json?.result, 200),
+  );
+
+  const bStatus = await call('baidu.tokenStatus');
+  check('baidu.tokenStatus 可调用', bStatus.status === 200 && bStatus.json?.result?.ok === true,
+    preview(bStatus.json?.result, 160));
+  // applicable 取决于当前 storageKind —— 不能写死哪一个，否则环境一变就误报。
+  // 断言的是「两者一致」：是百度后端才 applicable，不是就不 applicable。
+  {
+    const curKind = settingsValue?.storageKind || 'qqmail';
+    const stVal = bStatus.json?.result?.value || {};
+    const expectApplicable = curKind === 'baidupan';
+    check(
+      `baidu.tokenStatus 的 applicable 与 storageKind 一致（当前 ${curKind}）`,
+      stVal.applicable === expectApplicable,
+      preview({ curKind, applicable: stVal.applicable }, 160),
+    );
+  }
+
+  const bPoll = await call('baidu.authPoll', { deviceCode: 'NOT-A-REAL-CODE' });
+  // 会话表里没有这个 code → 应明确报「已失效」而不是崩
+  check('baidu.authPoll 对未知 deviceCode 给出明确结果',
+    bPoll.status === 200 && (bPoll.json?.result?.ok === true || bPoll.json?.result?.error?.code),
+    preview(bPoll.json?.result, 200));
+
+  // ---- 存储后端切换：只验校验分支，不真的切（切了会影响后续断言）
+  const ss = await call('storage.status');
+  check('storage.status 返回当前后端', typeof ss.json?.result?.value?.current === 'string',
+    preview(ss.json?.result?.value, 200));
+  check('storage.status 列出可选后端',
+    Array.isArray(ss.json?.result?.value?.kinds) && ss.json.result.value.kinds.length >= 2,
+    preview(ss.json?.result?.value?.kinds, 200));
+
+  const swBad = await call('storage.switch', { storageKind: 'not-a-real-backend' });
+  check('storage.switch 拒绝未知后端',
+    swBad.status === 200 && swBad.json?.result?.error?.code === 'INVALID',
+    preview(swBad.json?.result, 160));
+
+  const swSame = await call('storage.switch', {
+    storageKind: ss.json?.result?.value?.current || 'qqmail',
+  });
+  check('storage.switch 切到当前后端是幂等的',
+    swSame.status === 200 && swSame.json?.result?.ok === true,
+    preview(swSame.json?.result, 160));
 
   // ---- settings.get 必须把真正生效的开关暴露出来
   // 注意：encryptByDefault / sevenZipPath / compression 已随 A3 方案移除

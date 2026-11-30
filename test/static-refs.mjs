@@ -139,13 +139,19 @@ console.log('=== 重点核对：web-rpc.js 的上传/下载调用参数 ===');
     dlBlock ? '(检查到 runDownload 参数块)' : '(未找到 runDownload 调用)',
   );
 
+  // 传 storage 有两种合法写法：
+  //   旧：storage,                 （直接传 adapter）
+  //   新：storage: storage(),      （传 getter 的取值结果——运行期切换后端后仍取当前）
+  // 检的是「有没有传」，不是「怎么传」。
+  const STORAGE_ARG = /^\s*storage(\s*:\s*storage\(\))?\s*,\s*$/m;
+
   check(
     'runUpload 传了 storage（新路径必须项）',
-    uploadBlock ? /^\s*storage,\s*$/m.test(uploadBlock[1]) : false,
+    uploadBlock ? STORAGE_ARG.test(uploadBlock[1]) : false,
   );
   check(
     'runDownload 传了 storage',
-    dlBlock ? /^\s*storage,\s*$/m.test(dlBlock[1]) : false,
+    dlBlock ? STORAGE_ARG.test(dlBlock[1]) : false,
   );
 }
 

@@ -40,6 +40,16 @@ window.__ModuleLoader__.load({
       configRestore: 'config.restore',
       capacityGet: 'capacity.get',
       logsRead: 'logs.read',
+      // 百度后端 OAuth
+      baiduAuthStart: 'baidu.authStart',
+      baiduAuthPoll: 'baidu.authPoll',
+      baiduAuthClear: 'baidu.authClear',
+      baiduTokenStatus: 'baidu.tokenStatus',
+      baiduSaveApp: 'baidu.saveApp',
+      baiduAppStatus: 'baidu.appStatus',
+      // 运行期切换存储后端
+      storageSwitch: 'storage.switch',
+      storageStatus: 'storage.status',
     };
 
     const S = {
@@ -113,6 +123,24 @@ window.__ModuleLoader__.load({
         cursor: 'pointer',
       },
       note: { color: 'var(--dsw-alias-label-tertiary, #86909c)', fontSize: '12px' },
+      // 参数卡片内的分组小标题（通用 / 分卷 / 后端专属）
+      groupTitle: {
+        fontSize: '12px',
+        fontWeight: 600,
+        color: 'var(--dsw-alias-label-tertiary, #86909c)',
+        margin: '14px 0 6px',
+        paddingBottom: '4px',
+        borderBottom: '1px solid var(--dsw-alias-border-l2, #f0f1f4)',
+      },
+      // 「来源」小标注：跟在参数值后面，鼠标悬停才出气泡说明。
+      // 用虚线底边暗示「这里可以悬停」，不占额外宽度。
+      srcBadge: {
+        fontSize: '11px',
+        color: 'var(--dsw-alias-label-tertiary, #86909c)',
+        borderBottom: '1px dashed var(--dsw-alias-border-l2, #d0d3d9)',
+        cursor: 'help',
+        whiteSpace: 'nowrap',
+      },
       err: { color: 'var(--dsw-alias-state-error-primary, #f53f3f)', fontSize: '12px', whiteSpace: 'pre-wrap' },
       ok: { color: 'var(--dsw-alias-brand-primary, #165dff)', fontSize: '12px' },
       chip: {
@@ -286,6 +314,62 @@ window.__ModuleLoader__.load({
       return `${x.toFixed(x >= 100 ? 0 : x >= 10 ? 1 : 2)} ${units[i]}`;
     }
 
+    /**
+     * 配置项来源 → 一句人话 + 可信度等级。
+     * 用于「运行参数」卡片每行的小气泡（title 属性，鼠标悬停显示）。
+     *
+     * 为什么需要标注：卡片上的值来自三个不同的地方，
+     * 用户看不出哪项能在这页改、哪项改了要重启。不标就会误以为全能改。
+     */
+    const SOURCE_INFO = {
+      override: {
+        badge: '运行时覆盖',
+        trust: 'doubtful',
+        text: '你在这页改过，存在 runtime-override.json，立即生效（不用重启）。',
+      },
+      patch: {
+        badge: '配置文件',
+        trust: 'ok',
+        text: '来自 cordis.patch.yml，改完需要重启 DSH 才生效。',
+      },
+      default: {
+        badge: '代码默认值',
+        trust: 'doubtful',
+        text: '你从未配置过，这是代码里的兜底值，不是服务端的真实情况。',
+      },
+      adapter: {
+        badge: '实际生效',
+        trust: 'trusted',
+        text: '直接从当前存储适配器读到的真实值，本次传输就按这个执行。',
+      },
+    };
+
+    /**
+     * 一行「标签 + 值」，右侧可带来源小括号，悬停出气泡。
+     *
+     * @param label  左侧标签
+     * @param value  右侧展示值
+     * @param source 来源键（override/patch/default/adapter），省略则不加标注
+     * @param extra  额外说明，会拼进气泡
+     */
+    function ParamRow({ label, value, source, extra }) {
+      const info = source ? SOURCE_INFO[source] : null;
+      const tip = info ? `${info.badge}：${info.text}${extra ? `\n${extra}` : ''}` : extra || '';
+      const badgeStyle =
+        info && info.trust === 'trusted'
+          ? { ...S.srcBadge, color: 'var(--dsw-alias-state-success-primary, #00b42a)' }
+          : info && info.trust === 'ok'
+            ? { ...S.srcBadge, color: 'var(--dsw-alias-brand-primary, #165dff)' }
+            : S.srcBadge;
+      return h(
+        'div',
+        { style: S.row, title: tip },
+        h('span', { style: S.label }, label),
+        h('span', { style: { fontSize: '13px', wordBreak: 'break-all' } }, value),
+        info ? h('span', { style: badgeStyle }, info.badge) : null,
+      );
+    }
+
     function fmtTime(iso) {
       if (!iso) return '';
       const d = new Date(iso);
@@ -314,7 +398,14 @@ window.__ModuleLoader__.load({
 
     function StatusBar({ status, lock, onRefresh, busy }) {
       const lockText = (() => {
-        if (!status?.configured) return '未配置邮箱';
+        // 未配置时的提示也要按后端区分：百度后端不是「邮箱」
+        if (!status?.configured) {
+          return status?.storageKind === 'baidupan'
+            ? status?.baidu?.hasCredentials
+              ? '百度网盘已授权'
+              : '未授权百度网盘'
+            : '未配置邮箱';
+        }
         if (!lock) return '锁状态未知';
         if (lock.error) return `锁状态异常：${lock.error}`;
         if (lock.isMine) return `🔴 我正在操作（剩 ${Math.ceil((lock.remainingMs || 0) / 1000)} 秒）`;
@@ -354,6 +445,13 @@ window.__ModuleLoader__.load({
       const [bindDir, setBindDir] = useState('');
       const [msg, setMsg] = useState(null);
 
+      // 容量卡片的文案随后端而变：
+      //   qqmail  → 「邮箱占用」，分母是手填基线（exact=false，必须说明）
+      //   baidupan→ 「网盘占用」，分母是 /api/quota 的真实总容量
+      // 不能在网盘后端下继续显示「邮箱占用」——那会让人以为在看邮箱。
+      const isBaiduBackend = (list?.storageKind || status?.storageKind) === 'baidupan';
+      const capTitle = isBaiduBackend ? '网盘占用' : '邮箱占用';
+
       const capacity = list
         ? `${fmtBytes(list.occupiedBytes)} / ${fmtBytes(list.capacityBytes)}`
         : '-';
@@ -372,18 +470,27 @@ window.__ModuleLoader__.load({
               ? '容量已用 80% 以上，请注意'
               : '';
 
+      // 口径说明：三种情况完全不同，不能共用一句文案
+      const capNote = isBaiduBackend
+        ? list?.capacityUsedByAccount !== null && list?.capacityUsedByAccount !== undefined
+          ? `ⓘ 分母是整个网盘账号的总容量；账号已用 ${fmtBytes(list.capacityUsedByAccount)}（含与本插件无关的文件）`
+          : 'ⓘ 分母是整个网盘账号的总容量（含与本插件无关的文件）'
+        : list?.capacityExact === true
+          ? 'ⓘ 分母是服务端返回的真实容量'
+          : 'ⓘ 仅统计本插件占用（QQ 不提供 QUOTA 接口，真实用量请查网页版）';
+
       return h(
         'div',
         null,
         h(
           'div',
           { style: S.card },
-          h('h2', { style: S.h2 }, '邮箱占用'),
+          h('h2', { style: S.h2 }, capTitle),
           h(
             'div',
             { style: S.row },
             h('span', { style: { fontSize: '13px' } }, capacity),
-            h('span', { style: S.note }, 'ⓘ 仅统计本插件占用（QQ 不提供 QUOTA 接口，真实用量请查网页版）'),
+            h('span', { style: S.note }, capNote),
           ),
           list && list.capacityBytes > 0
             ? h(
@@ -995,17 +1102,656 @@ window.__ModuleLoader__.load({
       );
     }
 
-    function SettingsTab({ settings, onSave, onTest, status }) {
+    /**
+     * AppKey / SecretKey 填写卡片。
+     *
+     * 存到本机 credentials.json（600），不是环境变量——原因见后端
+     * baidu.saveApp 的注释：process.env 改动不持久，setx 要重启且进注册表明文。
+     *
+     * 安全：SecretKey 只以 password 输入框呈现，保存后不再回显；
+     * 状态里只显示 AppKey 尾 4 位供用户确认，SecretKey 连尾号都不显示。
+     */
+    function AppKeyForm({ status, call, onSaved }) {
+      const [appKey, setAppKey] = useState('');
+      const [appSecret, setAppSecret] = useState('');
+      const [msg, setMsg] = useState(null);
+      const [busy, setBusy] = useState(false);
+      const [appStatus, setAppStatus] = useState(null);
+
+      const loadStatus = useCallback(async () => {
+        const r = await call(EP.baiduAppStatus);
+        if (r.ok) setAppStatus(r.value);
+      }, [call]);
+
+      useEffect(() => {
+        loadStatus();
+      }, [loadStatus]);
+
+      const save = useCallback(async () => {
+        setBusy(true);
+        setMsg(null);
+        const r = await call(EP.baiduSaveApp, {
+          appKey: appKey.trim(),
+          appSecret: appSecret.trim(),
+        });
+        setBusy(false);
+        if (!r.ok) {
+          setMsg({ ok: false, text: r.text });
+          return;
+        }
+        setMsg({ ok: true, text: r.value?.message || '已保存' });
+        // 保存后立刻清空输入框（SecretKey 不该留在内存/DOM 里）
+        setAppKey('');
+        setAppSecret('');
+        await loadStatus();
+        onSaved?.();
+      }, [appKey, appSecret, call, loadStatus, onSaved]);
+
+      const ready = Boolean(appStatus?.hasAppKey && appStatus?.hasAppSecret);
+      const src = appStatus?.source;
+
+      return h(
+        'div',
+        { style: { marginBottom: '12px' } },
+
+        // 已配置时的状态提示
+        ready
+          ? h(
+              'div',
+              { style: { ...S.ok, marginBottom: '8px' } },
+              `AppKey / SecretKey 已配置（尾号 ${appStatus.appKeyTail}）` +
+                (src === 'env' ? '，来源：环境变量' : '，来源：本机 credentials.json'),
+            )
+          : h(
+              'div',
+              { style: { ...S.err, marginBottom: '8px' } },
+              '还没配置 AppKey / SecretKey，无法发起授权。',
+            ),
+
+        // 输入区（未配置时必填；已配置时可覆盖）
+        h(
+          'div',
+          { style: S.row },
+          h('span', { style: S.label }, 'AppKey'),
+          h('input', {
+            style: S.input,
+            value: appKey,
+            onChange: (e) => setAppKey(e.target.value),
+            placeholder: ready ? '留空 = 不修改' : '32 位字母数字',
+            autoComplete: 'off',
+            spellCheck: false,
+          }),
+        ),
+        h(
+          'div',
+          { style: S.row },
+          h('span', { style: S.label }, 'SecretKey'),
+          h('input', {
+            style: S.input,
+            type: 'password',
+            value: appSecret,
+            onChange: (e) => setAppSecret(e.target.value),
+            placeholder: ready ? '留空 = 不修改' : '32 位字母数字',
+            autoComplete: 'new-password',
+          }),
+        ),
+
+        h(
+          'div',
+          { style: { display: 'flex', gap: '8px', flexWrap: 'wrap' } },
+          h(
+            'button',
+            {
+              style: busy || !appKey.trim() || !appSecret.trim() ? { ...S.btn, opacity: 0.5 } : S.btnPrimary,
+              disabled: busy || !appKey.trim() || !appSecret.trim(),
+              onClick: save,
+            },
+            busy ? '保存中…' : '保存 AppKey',
+          ),
+        ),
+
+        msg ? h('div', { style: msg.ok ? S.ok : S.err, marginTop: '8px' }, msg.text) : null,
+
+        h(
+          'div',
+          { style: { ...S.note, marginTop: '8px' } },
+          '在百度网盘开放平台控制台 → 应用详情 → 「凭证」页复制 AppKey 与 SecretKey。' +
+            '只保存到本机 credentials.json（权限 600，不进配置、不进 git），不会写进环境变量——' +
+            '环境变量的改动在进程重启后就丢了，且 setx 会把凭据明文留在注册表里。',
+        ),
+      );
+    }
+
+    /**
+     * 存储后端切换卡片。
+     *
+     * ⚠️ 只换后端，**不迁移数据**。切换后旧后端的数据还在原处，
+     *    但新后端是空的——必须显式告知，否则用户会以为数据丢了。
+     */
+    function StorageCard({ status, call, onSwitched }) {
+      const cur = status?.storageKind || 'qqmail';
+      const kinds = status?.storageKinds || [
+        { id: 'qqmail', label: 'QQ 邮箱（IMAP）' },
+        { id: 'baidupan', label: '百度网盘（官方 API）' },
+      ];
+      const [pick_, setPick] = useState(cur);
+      const [appName, setAppName] = useState(status?.baidu?.appName || '');
+      const [msg, setMsg] = useState(null);
+      const [busy, setBusy] = useState(false);
+
+      useEffect(() => {
+        setPick(cur);
+        setAppName(status?.baidu?.appName || '');
+      }, [cur, status?.baidu?.appName]);
+
+      const changed = pick_ !== cur;
+      const needAppName = pick_ === 'baidupan' && !appName.trim();
+
+      const doSwitch = useCallback(async () => {
+        setBusy(true);
+        setMsg(null);
+        const r = await call(EP.storageSwitch, {
+          storageKind: pick_,
+          baiduAppName: appName.trim(),
+        });
+        setBusy(false);
+        if (!r.ok) {
+          setMsg({ ok: false, text: r.text });
+          return;
+        }
+        setMsg({ ok: true, text: r.value?.note || '已切换' });
+        onSwitched?.();
+      }, [appName, call, onSwitched, pick_]);
+
+      // 各后端的就绪状态：切换前先看红绿，避免切到没配好的后端。
+      // 键名是 baidu（status.get 的返回），不是 baidupan —— 后者只存在于 storage.status 里，
+      // 写错会导致这里恒为 false，百度按钮永远显示「未授权」。
+      const qqReady = Boolean(status?.qqmail?.configured);
+      const bdReady = Boolean(status?.baidu?.hasCredentials);
+
+      return h(
+        'div',
+        { style: S.card },
+        h('h2', { style: S.h2 }, '存储后端'),
+
+        h(
+          'div',
+          { style: { display: 'flex', gap: '8px', flexWrap: 'wrap', marginBottom: '12px' } },
+          kinds.map((k) =>
+            h(
+              'button',
+              {
+                key: k.id,
+                style: pick_ === k.id ? S.btnPrimary : S.btn,
+                onClick: () => setPick(k.id),
+                title:
+                  k.id === 'qqmail'
+                    ? qqReady ? '已配置' : '未配置凭据'
+                    : bdReady ? '已授权' : '未授权',
+              },
+              `${k.label}${k.id === cur ? '（当前）' : ''}`,
+            ),
+          ),
+        ),
+
+        // 选百度时要求填应用名
+        pick_ === 'baidupan'
+          ? h(
+              'div',
+              { style: S.row },
+              h('span', { style: S.label }, '应用名称'),
+              h('input', {
+                style: S.input,
+                value: appName,
+                onChange: (e) => setAppName(e.target.value),
+                placeholder: '你在百度开放平台创建应用时填的名字，例如 SyncShuttle',
+              }),
+            )
+          : null,
+
+        // 当前后端 vs 待切换后端的数据说明
+        changed
+          ? h(
+              'div',
+              { style: { ...S.note, marginBottom: '8px', color: 'var(--dsw-alias-label-warning, #b8860b)' } },
+              `即将从「${kinds.find((k) => k.id === cur)?.label || cur}」切到「${
+                kinds.find((k) => k.id === pick_)?.label || pick_
+              }」。` +
+                '切换不会删除旧后端的数据，但新后端是空的——需要在新后端重新上传一次才能看到项目。',
+            )
+          : h(
+              'div',
+              { style: { ...S.note, marginBottom: '8px' } },
+              `当前后端：${kinds.find((k) => k.id === cur)?.label || cur}` +
+                (status?.storageInfo?.volumeBytes
+                  ? `，分卷 ${Math.round(status.storageInfo.volumeBytes / 1024 / 1024)} MiB`
+                  : ''),
+            ),
+
+        h(
+          'div',
+          { style: { display: 'flex', gap: '8px', flexWrap: 'wrap' } },
+          h(
+            'button',
+            {
+              style: busy || !changed || needAppName ? { ...S.btn, opacity: 0.5 } : S.btnPrimary,
+              disabled: busy || !changed || needAppName,
+              onClick: doSwitch,
+            },
+            busy ? '切换中…' : changed ? '切换到此后端' : '已是当前后端',
+          ),
+        ),
+
+        msg ? h('div', { style: msg.ok ? S.ok : S.err, marginTop: '8px' }, msg.text) : null,
+
+        h(
+          'div',
+          { style: { ...S.note, marginTop: '10px' } },
+          '切换立即生效，不需要重启 DSH。选择会保存在本机 runtime-override.json，' +
+            '重启后仍然记得（优先级高于 profile 的 cordis.patch.yml）。',
+        ),
+      );
+    }
+
+    /**
+     * 百度网盘授权卡片（设备码模式）。
+     *
+     * 流程：点「开始授权」→ 后端申请设备码 → 界面展示用户码
+     *      → 用户去网页/手机输入 → 界面每 interval 秒轮询一次 → 成功后刷新
+     *
+     * 为什么轮询在前端而不是后端长轮询：
+     *   · 授权可能要几分钟，后端长连接会占住一次 RPC
+     *   · 用户可能随时取消，前端控制节奏更容易停
+     */
+    function BaiduAuthCard({ status, onDone, call }) {
+      const [phase, setPhase] = useState('idle'); // idle | waiting | success | error
+      const [info, setInfo] = useState(null); // { userCode, verificationUrl, qrcodeContent, interval, expiresIn }
+      const [msg, setMsg] = useState(null);
+      const [elapsed, setElapsed] = useState(0);
+      const timerRef = useRef(null);
+      const tickRef = useRef(null);
+
+      const stop = useCallback(() => {
+        if (timerRef.current) {
+          clearInterval(timerRef.current);
+          timerRef.current = null;
+        }
+        if (tickRef.current) {
+          clearInterval(tickRef.current);
+          tickRef.current = null;
+        }
+      }, []);
+
+      useEffect(() => stop, [stop]);
+
+      const start = useCallback(async () => {
+        stop();
+        setPhase('waiting');
+        setMsg({ ok: true, text: '正在申请设备码…' });
+        setElapsed(0);
+
+        const r = await call(EP.baiduAuthStart);
+        if (!r.ok) {
+          setPhase('error');
+          setMsg({ ok: false, text: r.text });
+          return;
+        }
+        const v = r.value;
+        setInfo(v);
+        setMsg({ ok: true, text: `请在 5 分钟内完成授权（用户码 ${v.userCode}）` });
+
+        // 秒表（显示已等待多久）
+        const startedAt = Date.now();
+        tickRef.current = setInterval(() => {
+          setElapsed(Math.floor((Date.now() - startedAt) / 1000));
+        }, 1000);
+
+        // 按后端给的 interval 轮询（实测要求 >=5 秒）
+        const iv = Math.max(5, Number(v.interval) || 5) * 1000;
+        timerRef.current = setInterval(async () => {
+          const pr = await call(EP.baiduAuthPoll, { deviceCode: v.deviceCode });
+          if (!pr.ok) {
+            // 单次失败不立刻放弃（网络抖动），继续轮询
+            setMsg({ ok: false, text: pr.text });
+            return;
+          }
+          const pv = pr.value;
+          if (pv.state === 'success') {
+            stop();
+            setPhase('success');
+            setMsg({ ok: true, text: `授权成功，token 有效期 ${pv.token?.expiresInDays || 30} 天` });
+            onDone?.();
+          } else if (pv.state === 'expired') {
+            stop();
+            setPhase('error');
+            setMsg({ ok: false, text: pv.message || '授权已过期，请重新开始' });
+          } else {
+            setMsg({ ok: true, text: pv.message || '等待授权…' });
+          }
+        }, iv);
+      }, [call, onDone, stop]);
+
+      const cancel = useCallback(() => {
+        stop();
+        setPhase('idle');
+        setInfo(null);
+        setMsg(null);
+      }, [stop]);
+
+      const b = status?.baidu || {};
+      const configured = b.hasCredentials;
+      // 没有 AppKey/SecretKey 就发不出授权请求 —— 按钮据此禁用
+      const appReady = Boolean(b.hasAppKey);
+
+      return h(
+        'div',
+        { style: S.card },
+        h('h2', { style: S.h2 }, '百度网盘授权'),
+
+        // 当前状态
+        h(
+          'div',
+          { style: { ...S.note, marginBottom: '10px' } },
+          configured
+            ? `已授权（AppName: ${b.appName || '-'}），token 剩余 ` +
+              (b.expiresAt ? `${Math.max(0, Math.round((b.expiresAt - Date.now()) / 86400000))} 天` : '未知')
+            : '未授权。需要先在百度网盘开放平台创建应用，拿到 AppKey / SecretKey。',
+        ),
+
+        // AppKey / SecretKey 配置区
+        // 顺序放在「开始授权」之前：没有 AppKey 根本发不出授权请求
+        h(AppKeyForm, { status, call, onSaved: onDone }),
+
+        // 开始授权按钮
+        phase === 'idle' || phase === 'error'
+          ? h(
+              'button',
+              {
+                style: appReady ? S.btnPrimary : { ...S.btn, opacity: 0.5 },
+                disabled: !appReady,
+                onClick: start,
+                title: appReady ? '' : '先填 AppKey / SecretKey',
+              },
+              configured ? '重新授权' : '开始授权',
+            )
+          : null,
+
+        // 等待授权：展示用户码与验证地址
+        phase === 'waiting' && info
+          ? h(
+              'div',
+              { style: { marginTop: '12px' } },
+              h(
+                'div',
+                { style: { ...S.note, marginBottom: '8px' } },
+                `已等待 ${elapsed} 秒（用户码 ${info.expiresIn || 300} 秒内有效）`,
+              ),
+              h(
+                'div',
+                {
+                  style: {
+                    padding: '12px',
+                    borderRadius: '8px',
+                    background: 'var(--dsw-alias-bg-secondary, #f5f6f7)',
+                    marginBottom: '10px',
+                  },
+                },
+                h('div', { style: { fontSize: '13px', marginBottom: '6px' } }, '① 打开下面地址：'),
+                h(
+                  'div',
+                  { style: { fontSize: '13px', marginBottom: '12px', wordBreak: 'break-all' } },
+                  info.verificationUrl || 'https://openapi.baidu.com/device',
+                ),
+                h('div', { style: { fontSize: '13px', marginBottom: '6px' } }, '② 输入用户码：'),
+                h(
+                  'div',
+                  {
+                    style: {
+                      fontSize: '24px',
+                      fontWeight: 700,
+                      letterSpacing: '3px',
+                      fontFamily: 'monospace',
+                    },
+                  },
+                  info.userCode,
+                ),
+                info.qrcodeContent
+                  ? h(
+                      'div',
+                      { style: { ...S.note, marginTop: '10px', wordBreak: 'break-all' } },
+                      `或用手机扫码：${info.qrcodeContent}`,
+                    )
+                  : null,
+              ),
+              h('button', { style: S.btn, onClick: cancel }, '取消'),
+            )
+          : null,
+
+        // 成功提示
+        phase === 'success'
+          ? h(
+              'div',
+              { style: { ...S.ok, marginTop: '10px' } },
+              msg?.text || '授权成功',
+            )
+          : null,
+
+        // 普通消息
+        msg && phase !== 'success'
+          ? h('div', { style: msg.ok ? { ...S.note, marginTop: '8px' } : { ...S.err, marginTop: '8px' } }, msg.text)
+          : null,
+
+        // 说明
+        h(
+          'div',
+          { style: { ...S.note, marginTop: '12px' } },
+          'AppKey / SecretKey 在百度网盘开放平台控制台的「凭证」页，' +
+            '可以用环境变量 BAIDU_APP_KEY / BAIDU_APP_SECRET 提供（推荐，不落盘）。' +
+            '授权后 token 存在本机 credentials.json（不进配置、不进 git）。',
+        ),
+      );
+    }
+
+    function SettingsTab({ settings, sources, onSave, onTest, status, call }) {
       const [account, setAccount] = useState('');
       const [token, setToken] = useState('');
       const [msg, setMsg] = useState(null);
       const [testing, setTesting] = useState(false);
       const [backups, setBackups] = useState(null);
+      // B 方案：进设置页时才拉一次百度运行时详情（会顺带一次 /api/quota）。
+      // 不放进全局 refresh()，否则每次轮询都会多打一次配额请求。
+      const [baiduDetail, setBaiduDetail] = useState(null);
+
+      // 存储后端决定「连接方式」卡片：
+      //   qqmail   → 邮箱地址 + 授权码（下面这段原样保留）
+      //   baidupan → OAuth 授权（设备码）
+      const kind = status?.storageKind || settings?.storageKind || 'qqmail';
+      const isBaidu = kind === 'baidupan';
+
+      // 百度运行时详情：只在当前后端是百度时拉一次
+      useEffect(() => {
+        if (!isBaidu) {
+          setBaiduDetail(null);
+          return undefined;
+        }
+        let alive = true;
+        call(EP.baiduTokenStatus)
+          .then((r) => {
+            if (!alive) return;
+            if (r?.ok && r.value?.applicable) setBaiduDetail(r.value);
+            else setBaiduDetail(null);
+          })
+          .catch(() => {
+            if (alive) setBaiduDetail(null);
+          });
+        return () => {
+          alive = false;
+        };
+      }, [isBaidu, call]);
+
+      // 百度账号类型：0 普通 / 1 会员 / 2 超级会员
+      const VIP_LABEL = { 0: '普通用户', 1: '会员', 2: '超级会员（SVIP）' };
+
+      /**
+       * 「运行参数」按三段渲染：通用 / 分卷 / 后端专属。
+       *
+       * 为什么分三段而不是按数据来源分：这三段各自回答一个不同的问题
+       * —— 「归档怎么做」「切多大」「这个后端有什么特别的」。
+       * 来源（override/patch/default）是次要信息，放进 tooltip 就够了，
+       * 混进分组反而让同一件事被拆到两处。
+       */
+      function RenderParams() {
+        const src = sources || {};
+        const info = status?.storageInfo || null;
+        const bd = baiduDetail || null;
+        const bdDetail = bd?.detail || null;
+
+        // 分卷大小以 adapter 的实测值为准：settings.volumeBytes 只是兜底，
+        // 正常路径下真正决定切分的是 adapter.volumeBytes。
+        const volBytes = Number(info?.volumeBytes) || Number(settings.volumeBytes) || 0;
+        const volMiB = volBytes ? Math.round(volBytes / (1024 * 1024)) : settings.volumeMiB;
+        const volSource = Number(info?.volumeBytes) ? 'adapter' : 'default';
+        const maxObj = info?.maxObjectBytes;
+
+        // token 剩余：优先用 ping 拿到的服务器校准值，其次用本地存的 expiresAt
+        let tokenText = null;
+        const tk = bdDetail?.token;
+        if (tk) {
+          if (tk.ok && Number.isFinite(tk.remainSec)) {
+            const d = Math.floor(tk.remainSec / 86400);
+            const hh = Math.floor((tk.remainSec % 86400) / 3600);
+            tokenText = `剩余 ${d > 0 ? `${d} 天 ` : ''}${hh} 小时${tk.refreshed ? '（本次已刷新）' : ''}`;
+          } else if (tk.expired) {
+            tokenText = '已失效，将尝试刷新';
+          } else {
+            tokenText = '状态未知（' + (tk.reason || '查询失败') + '）';
+          }
+        } else if (Number(settings?.baidu?.expiresAt) > 0) {
+          const ms = Number(settings.baidu.expiresAt) - Date.now();
+          tokenText = ms > 0 ? `剩余约 ${Math.floor(ms / 86400000)} 天` : '已过期';
+        }
+
+        return h(
+          'div',
+          null,
+          // ① 通用：与后端无关，改哪都一样
+          h('div', { style: S.groupTitle }, '通用'),
+          h(ParamRow, { label: '归档格式', value: 'ZIP（内置 zip.js，无需 7-Zip）' }),
+          h(ParamRow, { label: '分卷命名', value: '<版本>.001 / .002 / …' }),
+          h(ParamRow, {
+            label: '数据目录',
+            value: settings.dataDir,
+            extra: '本机存放临时分卷与下载缓存的位置，不参与同步。',
+          }),
+          h(ParamRow, {
+            label: '锁租期',
+            value: `${Math.round(Number(settings.lockTtlMs) / 1000)} 秒`,
+            source: src.lockTtlMs,
+            extra: '超时未续期才认为对方已退出；判断依据是服务器时钟，不是本机时钟。',
+          }),
+          h(ParamRow, {
+            label: '锁心跳',
+            value: `${Math.round(Number(settings.lockHeartbeatMs) / 1000)} 秒`,
+            source: src.lockHeartbeatMs,
+            extra: '传输过程中每隔这么久续期一次。',
+          }),
+
+          // ② 分卷：这两个值都来自 adapter，是本次传输真正在用的数
+          h('div', { style: S.groupTitle }, '分卷'),
+          h(ParamRow, {
+            label: '分卷大小',
+            value: `${volMiB} MiB`,
+            source: volSource,
+            extra: volSource === 'adapter'
+              ? '当前存储适配器声明的值，本次传输就按它切。'
+              : '未能从适配器读到，回落为配置里的兜底值。',
+          }),
+          h(ParamRow, {
+            label: '单文件上限',
+            value: maxObj === null || maxObj === undefined ? '不限' : fmtBytes(maxObj),
+            source: info ? 'adapter' : undefined,
+            extra: '后端对单个对象的硬限制；分卷大小通常远小于它，所以不会触发。',
+          }),
+
+          // ③ 后端专属：只显示当前后端相关的项，避免无关信息干扰
+          h('div', { style: S.groupTitle }, isBaidu ? '百度网盘' : 'QQ 邮箱'),
+          isBaidu
+            ? h(
+                'div',
+                null,
+                h(ParamRow, {
+                  label: '应用名称',
+                  value: settings.baiduAppName || '（未设置）',
+                  source: src.baiduAppName,
+                  extra: '第三方应用在网盘里只能有一个目录，路径由它决定。',
+                }),
+                h(ParamRow, {
+                  label: '应用目录',
+                  value: bdDetail?.appRoot || (settings.baiduAppName ? `/apps/${settings.baiduAppName}` : '（未创建）'),
+                  source: bdDetail?.appRoot ? 'adapter' : undefined,
+                  extra: '首次写入时才真正创建，之前不存在是正常的。',
+                }),
+                h(ParamRow, {
+                  label: '账号类型',
+                  value: Number.isFinite(bdDetail?.vipType)
+                    ? VIP_LABEL[bdDetail.vipType] || `未知（${bdDetail.vipType}）`
+                    : bd?.pingOk === false
+                      ? '读取失败'
+                      : '读取中…',
+                  source: bdDetail ? 'adapter' : undefined,
+                  extra: '只影响单块大小与单文件上限，不影响能否使用。',
+                }),
+                h(ParamRow, {
+                  label: '单块大小',
+                  value: bdDetail?.blockBytes ? fmtBytes(bdDetail.blockBytes) : '—',
+                  source: bdDetail?.blockBytes ? 'adapter' : undefined,
+                  extra: '上传分片单位。超级会员更大，同样的文件请求数会少很多。',
+                }),
+                h(ParamRow, {
+                  label: '授权令牌',
+                  value: tokenText || '—',
+                  source: tk ? 'adapter' : undefined,
+                  extra: '有效期内不必重新授权；临近过期会自动续期一次。',
+                }),
+              )
+            : h(
+                'div',
+                null,
+                h(ParamRow, {
+                  label: 'IMAP 服务器',
+                  value: `${settings.imapHost}:${settings.imapPort}`,
+                  source: src.imapHost || src.imapPort,
+                  extra: '由预设 imapHost / imapPort 决定。',
+                }),
+                h(ParamRow, {
+                  label: '容量基线',
+                  value: fmtBytes(settings.capacityBytes),
+                  source: src.capacityBytes,
+                  extra: '邮箱不提供 QUOTA 接口，这个数是手填的基线，不是服务端上限。',
+                }),
+              ),
+        );
+      }
 
       return h(
         'div',
         null,
-        h(
+        // ① 存储后端切换（放最上面：它是「用哪个后端」的总开关）
+        h(StorageCard, {
+          status,
+          call,
+          onSwitched: () => onTest?.('refresh'),
+        }),
+
+        // ② 该后端的连接/授权方式
+        isBaidu
+          ? h(BaiduAuthCard, {
+              status,
+              call,
+              // 授权成功后要求父组件刷新 status（拿到新的 token 剩余有效期）
+              onDone: () => onTest?.('refresh'),
+            })
+          : h(
           'div',
           { style: S.card },
           h('h2', { style: S.h2 }, '邮箱连接'),
@@ -1069,19 +1815,14 @@ window.__ModuleLoader__.load({
           'div',
           { style: S.card },
           h('h2', { style: S.h2 }, '运行参数（只读）'),
-          settings
-            ? h(
-                'div',
-                null,
-                h('div', { style: S.row }, h('span', { style: S.label }, 'IMAP'), h('span', { style: { fontSize: '13px' } }, `${settings.imapHost}:${settings.imapPort}`)),
-                h('div', { style: S.row }, h('span', { style: S.label }, '分卷大小'), h('span', { style: { fontSize: '13px' } }, `${settings.volumeMiB} MiB`)),
-                h('div', { style: S.row }, h('span', { style: S.label }, '归档格式'), h('span', { style: { fontSize: '13px' } }, 'ZIP（内置，无需安装 7-Zip）')),
-                h('div', { style: S.row }, h('span', { style: S.label }, '分卷命名'), h('span', { style: { fontSize: '13px' } }, '<版本>.001 / .002 / …')),
-                h('div', { style: S.row }, h('span', { style: S.label }, '数据目录'), h('span', { style: { fontSize: '13px' } }, settings.dataDir)),
-                h('div', { style: S.row }, h('span', { style: S.label }, '锁租期'), h('span', { style: { fontSize: '13px' } }, `${Math.round(settings.lockTtlMs / 1000)} 秒`)),
-              )
-            : h('div', { style: S.note }, '加载中…'),
-          h('div', { style: { ...S.note, marginTop: '8px' } }, '这些值来自 profile 的 cordis.patch.yml，改配置后重启 DSH 生效。'),
+          settings ? RenderParams() : h('div', { style: S.note }, '加载中…'),
+          h(
+            'div',
+            { style: { ...S.note, marginTop: '10px' } },
+            '悬停带虚线的标注可看该项来自哪一层、可信度如何。' +
+              '通用项与后端配置取自 cordis.patch.yml（改完需重启 DSH）；' +
+              '存储后端与应用名取自运行时覆盖 runtime-override.json（在这页改立即生效）。',
+          ),
         ),
 
         h(
@@ -1183,6 +1924,8 @@ window.__ModuleLoader__.load({
       const [lock, setLock] = useState(null);
       const [list, setList] = useState(null);
       const [settings, setSettings] = useState(null);
+      // 每个配置项来自哪一层（override / patch / default），只用于 tooltip 标注
+      const [sources, setSources] = useState({});
       const [job, setJob] = useState(null);
       const [busy, setBusy] = useState(false);
       const pollRef = useRef(null);
@@ -1209,7 +1952,10 @@ window.__ModuleLoader__.load({
         const ls = await call(EP.projectsList);
         if (ls.ok) setList(ls.value);
         const se = await call(EP.settings);
-        if (se.ok) setSettings(se.value.settings);
+        if (se.ok) {
+          setSettings(se.value.settings);
+          setSources(se.value.sources || {});
+        }
         setBusy(false);
       }, [call]);
 
@@ -1361,6 +2107,11 @@ window.__ModuleLoader__.load({
 
       const onTest = useCallback(
         async (what, extra) => {
+          // 百度授权成功后，父组件调这个刷新整体状态（含 token 剩余有效期）
+          if (what === 'refresh') {
+            await refresh();
+            return { ok: true, text: '已刷新状态' };
+          }
           if (what === 'backups') {
             const r = await call(EP.configBackups);
             return r.ok ? { ok: true, value: r.value } : { ok: false, text: r.text };
@@ -1455,7 +2206,7 @@ window.__ModuleLoader__.load({
             })
           : null,
         tab === 'logs' ? h(LogsTab, { onLoad: onLoadLogs, status }) : null,
-        tab === 'settings' ? h(SettingsTab, { settings, onSave: onSaveCreds, onTest, status }) : null,
+        tab === 'settings' ? h(SettingsTab, { settings, sources, onSave: onSaveCreds, onTest, status, call }) : null,
       );
     }
 

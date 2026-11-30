@@ -12,6 +12,10 @@ projects.json.bak-*
 cred.txt
 test-cred.txt
 sync-shuttle-cred.txt
+# 百度网盘 token（诊断脚本产物，含 access_token / refresh_token）
+baidu-token.json
+*token.json
+device_code.json
 
 # 日志
 logs/
@@ -44,3 +48,8 @@ desktop.ini
 # 临时调试脚本（以 _ 开头的一次性验证脚本，不提交）
 test/_*.mjs
 _*.mjs
+test/_placeholder.md
+
+# npm pack 产物
+*.tgz
+
