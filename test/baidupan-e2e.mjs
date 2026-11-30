@@ -14,6 +14,7 @@ import fs from 'node:fs';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import { createStorageAdapter } from '../lib/storage/index.js';
+import { validateMeta } from '../lib/storage/adapter.js';
 
 const APP = 'SyncShuttle';
 const PREFIX = 'Testing-';
@@ -225,6 +226,90 @@ check('remove 返回 removed=1', rmRes.removed === 1, JSON.stringify(rmRes));
 const afterRm = await storage.list({ collection: 'data' });
 check('删除后 data list 为空', afterRm.filter((e) => e.meta.version.versionId === versionId).length === 0,
   String(afterRm.length));
+
+// ── 5b. 多卷版本（验证「每版本只读一份 sidecar」的真实成立性）
+//
+// 这条是本次优化的核心假设：同版本各卷的 sidecar 里 `version.volumes` 是完整清单，
+// 所以只读最低 index 那卷的 sidecar 就能还原全部卷的 bytes/sha256。
+// 单元测试用的是造的假数据，只有真跑一遍才能确认百度确实原样存回。
+console.log('\n--- 5b. 多卷版本（sidecar 优化）---');
+const N_VOLS = 3;
+const multiId = `SS-MULTI${Date.now().toString(36).toUpperCase()}`;
+const volBodies = [];
+const volDescs = [];
+for (let i = 1; i <= N_VOLS; i += 1) {
+  // 每卷内容不同且不可压缩，确保 sha256 各不相同
+  const b = crypto.randomBytes(200 * 1024 + i);
+  volBodies.push(b);
+  volDescs.push({ index: i, bytes: b.length, sha256: sha(b) });
+}
+const multiMeta = {
+  project: 'E2E多卷',
+  version: '20261130T140000',
+  versionId: multiId,
+  total: N_VOLS,
+  compression: 'zip deflate',
+  encrypted: false,
+  topDir: 'multi',
+  sourceFiles: N_VOLS,
+  sourceBytes: volDescs.reduce((s, v) => s + v.bytes, 0),
+  archiveBytes: volDescs.reduce((s, v) => s + v.bytes, 0),
+  archiveSha256: sha(Buffer.concat(volBodies)),
+  created: new Date().toISOString(),
+  keepPrev: false,
+  volumes: volDescs,
+};
+
+for (let i = 0; i < N_VOLS; i += 1) {
+  await storage.put({
+    collection: 'data',
+    key: `${multiMeta.project}\u0000${multiMeta.version}`,
+    meta: { version: multiMeta, volume: volDescs[i] },
+    body: volBodies[i],
+  });
+}
+
+const multiEntries = (await storage.list({ collection: 'data' }))
+  .filter((e) => e.meta.version.versionId === multiId);
+check(`多卷 list 返回 ${N_VOLS} 卷`, multiEntries.length === N_VOLS, String(multiEntries.length));
+
+const byIdx = new Map(multiEntries.map((e) => [e.meta.volume.index, e]));
+for (const d of volDescs) {
+  const e = byIdx.get(d.index);
+  check(`第 ${d.index} 卷 bytes 从 sidecar 完整清单还原`, e?.meta.volume.bytes === d.bytes,
+    `${e?.meta.volume.bytes} vs ${d.bytes}`);
+  check(`第 ${d.index} 卷 sha256 从 sidecar 完整清单还原`, e?.meta.volume.sha256 === d.sha256,
+    e?.meta.volume.sha256);
+}
+check('每卷都带完整版本清单（total）', multiEntries.every((e) => e.meta.version.total === N_VOLS),
+  multiEntries.map((e) => e.meta.version.total).join(','));
+check('每卷都带完整 volumes 数组（护栏 3）',
+  multiEntries.every((e) => Array.isArray(e.meta.version.volumes) && e.meta.version.volumes.length === N_VOLS),
+  multiEntries.map((e) => e.meta.version.volumes?.length).join(','));
+check('多卷 meta 全部通过 validateMeta', multiEntries.every((e) => validateMeta(e.meta).ok),
+  multiEntries.map((e) => validateMeta(e.meta).message).join('|'));
+
+// 逐卷 get 校验正文
+for (const d of volDescs) {
+  const e = byIdx.get(d.index);
+  const got = await storage.get({ collection: 'data', ref: e.ref });
+  check(`第 ${d.index} 卷 get 正文 SHA-256 一致`, sha(got.body) === d.sha256, sha(got.body));
+}
+
+// 删掉一卷后，剩下 2 卷仍能报出 total=3（护栏 3 的核心价值）
+const dropOne = byIdx.get(2).ref;
+await storage.remove({ collection: 'data', refs: [dropOne] });
+const afterDrop = (await storage.list({ collection: 'data' })).filter((e) => e.meta.version.versionId === multiId);
+check('删掉第 2 卷后剩 2 卷', afterDrop.length === 2, String(afterDrop.length));
+check('剩下的卷仍知道该有 3 卷（护栏 3）', afterDrop.every((e) => e.meta.version.total === N_VOLS),
+  afterDrop.map((e) => e.meta.version.total).join(','));
+check('剩余卷的完整清单仍列全 3 卷', afterDrop.every((e) => e.meta.version.volumes.length === N_VOLS),
+  afterDrop.map((e) => e.meta.version.volumes?.length).join(','));
+
+// 清理多卷
+await storage.remove({ collection: 'data', refs: afterDrop.map((e) => e.ref) });
+const multiAfter = (await storage.list({ collection: 'data' })).filter((e) => e.meta.version.versionId === multiId);
+check('多卷清理后无残留', multiAfter.length === 0, String(multiAfter.length));
 
 // 清理 config
 await storage.remove({ collection: 'config', refs: cfgEntries.map((e) => e.ref) });

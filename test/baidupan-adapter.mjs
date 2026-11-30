@@ -573,5 +573,323 @@ console.log('\n=== 12. 限流退避 ===');
   check('确实重试了（3 次调用）', n === 3, String(n));
 }
 
+// ── 13. list 请求数优化：每个版本只读一份 sidecar
+console.log('\n=== 13. list sidecar 读取优化 ===');
+
+/** 造一份 sidecar 内容（volumes 是完整清单，符合护栏 3）。 */
+function mkSide(versionId, vols, project = 'p') {
+  return JSON.stringify({
+    schema: 1,
+    savedAtMs: 1,
+    version: {
+      project,
+      version: 'v1',
+      versionId,
+      total: vols.length,
+      archiveBytes: vols.reduce((s, v) => s + v.bytes, 0),
+      archiveSha256: 'a'.repeat(64),
+      sourceFiles: 1,
+      sourceBytes: 10,
+      volumes: vols,
+    },
+    volume: vols[0],
+    volumes: vols,
+  });
+}
+
+/** 造一个假百度：list 给固定条目，filemetas 按请求的 fsids 回 dlink，dlink 回 sidecar 内容。 */
+function makeSidecarBaidu(listEntries, sidecarByFsid, volumeByFsid = new Map()) {
+  const fileCalls = [];
+  let listCalls = 0;
+  let dlinkFetches = 0;
+  const fake = makeFakeBaidu({
+    list: () => {
+      listCalls += 1;
+      return { errno: 0, list: listEntries };
+    },
+    filemetas: (c) => {
+      const ids = JSON.parse(c.query.fsids);
+      fileCalls.push(ids);
+      return {
+        errno: 0,
+        info: ids.map((id) => ({ fs_id: id, dlink: `https://d.pcs.baidu.com/file/x?fid=${id}` })),
+      };
+    },
+  });
+  const fetchImpl = async (url, init) => {
+    if (String(url).includes('d.pcs.baidu.com')) {
+      dlinkFetches += 1;
+      const id = Number(new URL(url).searchParams.get('fid'));
+      const buf = volumeByFsid.get(id) || Buffer.from(sidecarByFsid.get(id) ?? '{}', 'utf8');
+      return {
+        ok: true,
+        status: 200,
+        arrayBuffer: async () => buf,
+        text: async () => buf.toString('utf8'),
+      };
+    }
+    return fake.fetchImpl(url, init);
+  };
+  return {
+    fetchImpl,
+    fileCalls,
+    get listCalls() { return listCalls; },
+    get dlinkFetches() { return dlinkFetches; },
+  };
+}
+
+{
+  // 一个版本 3 卷；3 份 sidecar 的 volumes 都是完整 3 条
+  const vols = [
+    { index: 1, bytes: 10, sha256: '1'.repeat(64) },
+    { index: 2, bytes: 20, sha256: '2'.repeat(64) },
+    { index: 3, bytes: 30, sha256: '3'.repeat(64) },
+  ];
+  const listEntries = [];
+  const sidecarByFsid = new Map();
+  for (const v of vols) {
+    listEntries.push({
+      server_filename: `SS-OPT.zip.00${v.index}`, isdir: 0, size: String(v.bytes),
+      server_mtime: 1796000000, fs_id: 100 + v.index,
+    });
+    listEntries.push({
+      server_filename: `SS-OPT.zip.00${v.index}.meta.json`, isdir: 0, size: '300',
+      server_mtime: 1796000000, fs_id: 200 + v.index,
+    });
+    sidecarByFsid.set(200 + v.index, mkSide('SS-OPT', vols));
+  }
+
+  const b = makeSidecarBaidu(listEntries, sidecarByFsid);
+  const a = createStorageAdapter('baidupan', { appName: 'X', credentials: baseCreds, fetchImpl: b.fetchImpl });
+  const entries = await a.list({ collection: 'data' });
+
+  check('3 卷全部返回', entries.length === 3, String(entries.length));
+  check('只 list 1 次目录', b.listCalls === 1, String(b.listCalls));
+  check('只发 1 次 filemetas（批量取 sidecar dlink）', b.fileCalls.length === 1, String(b.fileCalls.length));
+  check('只下载 1 份 sidecar（最低 index 那卷）', b.dlinkFetches === 1, String(b.dlinkFetches));
+  check('批量 fsids 只含最低 index 的 sidecar', JSON.stringify(b.fileCalls[0]) === '[201]', JSON.stringify(b.fileCalls[0]));
+
+  // 关键：没读过 sidecar 的两卷，sha256/bytes 也要来自完整清单而不是列表 size
+  const byIdx = new Map(entries.map((e) => [e.meta.volume.index, e]));
+  check('第 2 卷 sha256 来自 sidecar 完整清单',
+    byIdx.get(2)?.meta.volume.sha256 === '2'.repeat(64), byIdx.get(2)?.meta.volume.sha256);
+  check('第 3 卷 bytes 来自 sidecar 完整清单',
+    byIdx.get(3)?.meta.volume.bytes === 30, String(byIdx.get(3)?.meta.volume.bytes));
+  check('每卷 meta 都通过 validateMeta', entries.every((e) => validateMeta(e.meta).ok),
+    entries.map((e) => validateMeta(e.meta).message).join('|'));
+  check('每卷 ref 仍是分卷绝对路径',
+    byIdx.get(1)?.ref === '/apps/X/data/SS-OPT.zip.001', byIdx.get(1)?.ref);
+}
+
+{
+  // filemetas 批量必须按 100 切（实测：101 个就 errno=3）
+  const N = 150;
+  const listEntries = [];
+  const sidecarByFsid = new Map();
+  for (let i = 0; i < N; i += 1) {
+    const vId = `VV${String(i).padStart(4, '0')}`;
+    const vol = { index: 1, bytes: 10, sha256: 'd'.repeat(64) };
+    listEntries.push({
+      server_filename: `${vId}.zip.001`, isdir: 0, size: '10',
+      server_mtime: 1796000000, fs_id: 10000 + i,
+    });
+    listEntries.push({
+      server_filename: `${vId}.zip.001.meta.json`, isdir: 0, size: '300',
+      server_mtime: 1796000000, fs_id: 20000 + i,
+    });
+    sidecarByFsid.set(20000 + i, mkSide(vId, [vol]));
+  }
+
+  const b = makeSidecarBaidu(listEntries, sidecarByFsid);
+  const a = createStorageAdapter('baidupan', { appName: 'X', credentials: baseCreds, fetchImpl: b.fetchImpl });
+  const entries = await a.list({ collection: 'data' });
+
+  check('150 个版本全部返回', entries.length === N, String(entries.length));
+  check('150 个 sidecar 切成 2 批（100 + 50）', b.fileCalls.length === 2, String(b.fileCalls.length));
+  check('第一批 100 个 fs_id', b.fileCalls[0]?.length === 100, String(b.fileCalls[0]?.length));
+  check('第二批 50 个 fs_id', b.fileCalls[1]?.length === 50, String(b.fileCalls[1]?.length));
+  check('150 份 sidecar 都下载了', b.dlinkFetches === N, String(b.dlinkFetches));
+  check('150 个版本 meta 全有效', entries.every((e) => validateMeta(e.meta).ok));
+}
+
+{
+  // list 分页：第一页满 1000 条才继续翻（服务端会忽略 limit 但 start 有效）
+  const starts = [];
+  const fetchImpl = makeFakeBaidu({
+    list: (c) => {
+      const start = Number(c.query.start || 0);
+      starts.push(start);
+      if (start === 0) {
+        return {
+          errno: 0,
+          list: Array.from({ length: 1000 }, (_, i) => ({
+            server_filename: `f${i}.txt`, isdir: 0, size: '1', server_mtime: 1796000000, fs_id: i + 1,
+          })),
+        };
+      }
+      if (start === 1000) {
+        return {
+          errno: 0,
+          list: [{ server_filename: 'last.zip.001', isdir: 0, size: '10', server_mtime: 1796000000, fs_id: 9999 }],
+        };
+      }
+      return { errno: 0, list: [] };
+    },
+  }).fetchImpl;
+  const a = createStorageAdapter('baidupan', { appName: 'X', credentials: baseCreds, fetchImpl });
+  const r = await a.list({ collection: 'data' });
+  check('满 1000 条时翻页（start=0 → start=1000）', JSON.stringify(starts) === '[0,1000]', JSON.stringify(starts));
+  check('第 2 页的分卷被收进来', r.length === 1 && r[0].ref.endsWith('last.zip.001'),
+    JSON.stringify(r.map((x) => x.ref)));
+}
+
+{
+  // 目录不满 1000 条时不翻页（不应多发请求）
+  const starts = [];
+  const fetchImpl = makeFakeBaidu({
+    list: (c) => {
+      starts.push(Number(c.query.start || 0));
+      return { errno: 0, list: [] };
+    },
+  }).fetchImpl;
+  const a = createStorageAdapter('baidupan', { appName: 'X', credentials: baseCreds, fetchImpl });
+  const r = await a.list({ collection: 'data' });
+  check('空目录只发 1 次 list', starts.length === 1, String(starts.length));
+  check('空目录返回空数组', Array.isArray(r) && r.length === 0, String(r.length));
+}
+
+{
+  // get() 复用 list 里已有的 sidecar fs_id，不该再 list 一次
+  const vol = { index: 1, bytes: 10, sha256: '1'.repeat(64) };
+  const listEntries = [
+    { server_filename: 'SS-GGG.zip.001', isdir: 0, size: '10', server_mtime: 1796000000, fs_id: 301 },
+    { server_filename: 'SS-GGG.zip.001.meta.json', isdir: 0, size: '300', server_mtime: 1796000000, fs_id: 302 },
+  ];
+  const sidecarByFsid = new Map([[302, mkSide('SS-GGG', [vol])]]);
+  const volumeByFsid = new Map([[301, Buffer.from('VOLUME-BYTES', 'utf8')]]);
+
+  const b = makeSidecarBaidu(listEntries, sidecarByFsid, volumeByFsid);
+  const a = createStorageAdapter('baidupan', { appName: 'X', credentials: baseCreds, fetchImpl: b.fetchImpl });
+  const got = await a.get({ collection: 'data', ref: '/apps/X/data/SS-GGG.zip.001' });
+
+  check('get 只 list 1 次（复用 sidecar fs_id）', b.listCalls === 1, String(b.listCalls));
+  check('get 返回分卷正文', got.body.toString('utf8') === 'VOLUME-BYTES', got.body.toString('utf8'));
+  check('get 的 meta 来自 sidecar', got.meta.version.archiveSha256 === 'a'.repeat(64),
+    got.meta.version.archiveSha256);
+  check('get 的 meta 通过 validateMeta', validateMeta(got.meta).ok, validateMeta(got.meta).message);
+}
+
+{
+  // 最低 index 那卷的 sidecar 损坏 → 退回同版本其它卷再读一份
+  const vols = [
+    { index: 1, bytes: 10, sha256: '1'.repeat(64) },
+    { index: 2, bytes: 20, sha256: '2'.repeat(64) },
+  ];
+  const listEntries = [];
+  const sidecarByFsid = new Map();
+  for (const v of vols) {
+    listEntries.push({
+      server_filename: `SS-BAD.zip.00${v.index}`, isdir: 0, size: String(v.bytes),
+      server_mtime: 1796000000, fs_id: 400 + v.index,
+    });
+    listEntries.push({
+      server_filename: `SS-BAD.zip.00${v.index}.meta.json`, isdir: 0, size: '300',
+      server_mtime: 1796000000, fs_id: 500 + v.index,
+    });
+  }
+  sidecarByFsid.set(501, 'not-json'); // 最低 index 那份坏掉
+  sidecarByFsid.set(502, mkSide('SS-BAD', vols));
+
+  const b = makeSidecarBaidu(listEntries, sidecarByFsid);
+  const a = createStorageAdapter('baidupan', { appName: 'X', credentials: baseCreds, fetchImpl: b.fetchImpl });
+  const entries = await a.list({ collection: 'data' });
+  check('最低 index sidecar 损坏时退回其它卷', entries.every((e) => e.meta.version.archiveSha256 === 'a'.repeat(64)),
+    entries.map((e) => e.meta.version.archiveSha256).join('|'));
+  check('退回后 2 卷都有效', entries.length === 2 && entries.every((e) => validateMeta(e.meta).ok),
+    String(entries.length));
+}
+
+{
+  // 一个版本的所有 sidecar 都坏 → 最少退化为「缺卷」信号，不能让 list 抛错
+  const listEntries = [
+    { server_filename: 'SS-NONE.zip.001', isdir: 0, size: '10', server_mtime: 1796000000, fs_id: 601 },
+    { server_filename: 'SS-NONE.zip.001.meta.json', isdir: 0, size: '3', server_mtime: 1796000000, fs_id: 602 },
+  ];
+  const b = makeSidecarBaidu(listEntries, new Map([[602, 'not-json']]));
+  const a = createStorageAdapter('baidupan', { appName: 'X', credentials: baseCreds, fetchImpl: b.fetchImpl });
+  const entries = await a.list({ collection: 'data' });
+  check('sidecar 全坏时仍返回对象（供上层发现缺卷）', entries.length === 1, String(entries.length));
+  check('退化 meta 的 total=0（缺卷信号）', entries[0]?.meta.version.total === 0,
+    String(entries[0]?.meta.version.total));
+  check('退化 meta 不带 valid sha256', entries[0]?.meta.volume.sha256 === '', entries[0]?.meta.volume.sha256);
+}
+
+{
+  // remove 分批 + 重试 + 计数（不能把 sidecar 算成对象，也不能反复计数）
+  let deleteCalls = 0;
+  let failOnce = false;
+  const fetchImpl = makeFakeBaidu({
+    filemanager: (c) => {
+      deleteCalls += 1;
+      // 第 2 批的第 1 次调用返回 500，验证会重试
+      if (deleteCalls === 2 && !failOnce) {
+        failOnce = true;
+        return { __http500: true };
+      }
+      const paths = JSON.parse(new URLSearchParams(String(c.body)).get('filelist'));
+      return { errno: 0, info: paths.map((p) => ({ errno: 0, path: p })) };
+    },
+  });
+
+  // 让 500 走"非法 JSON"路径（真实报错形态是 BAIDU_BAD_RESPONSE）
+  const rawFetch = fetchImpl.fetchImpl;
+  const wrapped = async (url, init) => {
+    const r = await rawFetch(url, init);
+    const payload = await r.json();
+    if (payload.__http500) {
+      return {
+        ok: false, status: 500,
+        text: async () => '<html>500 Internal Server Error</html>',
+        json: async () => { throw new Error('not json'); },
+      };
+    }
+    return r;
+  };
+
+  const a = createStorageAdapter('baidupan', { appName: 'X', credentials: baseCreds, fetchImpl: wrapped });
+  // 25 卷 → 50 个路径 → 应切成 3 批（20 + 20 + 10）
+  const refs = Array.from({ length: 25 }, (_, i) => `/apps/X/data/V${String(i + 1).padStart(3, '0')}.zip.001`);
+  const r = await a.remove({ collection: 'data', refs });
+
+  check('remove 25 卷返回 removed=25（sidecar 不算对象）', r.removed === 25, JSON.stringify(r));
+  check('remove 切成 3 批（20+20+10）+ 第 2 批重试一次 = 4 次调用',
+    deleteCalls === 4, String(deleteCalls));
+}
+
+{
+  // 单批持续失败时不抛错（清理是尽力而为），只少报删掉的
+  const fetchImpl = async (url) => {
+    const s = String(url);
+    if (s.includes('method=filemanager')) {
+      return {
+        ok: false, status: 500,
+        text: async () => '<html>500</html>',
+        json: async () => { throw new Error('not json'); },
+      };
+    }
+    return { ok: true, status: 200, json: async () => ({ errno: 0 }), text: async () => '{}' };
+  };
+  const a = createStorageAdapter('baidupan', { appName: 'X', credentials: baseCreds, fetchImpl });
+  let threw = null;
+  let r = null;
+  try {
+    r = await a.remove({ collection: 'data', refs: ['/apps/X/data/V1.zip.001'] });
+  } catch (e) {
+    threw = e;
+  }
+  check('单批持续 500 不抛错', threw === null, threw?.message);
+  check('删除失败时 removed=0（不虚报）', r?.removed === 0, JSON.stringify(r));
+}
+
 console.log(`\n== ${pass} 通过 / ${fail} 失败 ==`);
 process.exit(fail === 0 ? 0 : 1);
