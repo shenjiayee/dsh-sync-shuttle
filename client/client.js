@@ -324,7 +324,14 @@ window.__ModuleLoader__.load({
 
     function StatusBar({ status, lock, onRefresh, busy }) {
       const lockText = (() => {
-        if (!status?.configured) return '未配置邮箱';
+        // 未配置时的提示也要按后端区分：百度后端不是「邮箱」
+        if (!status?.configured) {
+          return status?.storageKind === 'baidupan'
+            ? status?.baidu?.hasCredentials
+              ? '百度网盘已授权'
+              : '未授权百度网盘'
+            : '未配置邮箱';
+        }
         if (!lock) return '锁状态未知';
         if (lock.error) return `锁状态异常：${lock.error}`;
         if (lock.isMine) return `🔴 我正在操作（剩 ${Math.ceil((lock.remainingMs || 0) / 1000)} 秒）`;
@@ -364,6 +371,13 @@ window.__ModuleLoader__.load({
       const [bindDir, setBindDir] = useState('');
       const [msg, setMsg] = useState(null);
 
+      // 容量卡片的文案随后端而变：
+      //   qqmail  → 「邮箱占用」，分母是手填基线（exact=false，必须说明）
+      //   baidupan→ 「网盘占用」，分母是 /api/quota 的真实总容量
+      // 不能在网盘后端下继续显示「邮箱占用」——那会让人以为在看邮箱。
+      const isBaiduBackend = (list?.storageKind || status?.storageKind) === 'baidupan';
+      const capTitle = isBaiduBackend ? '网盘占用' : '邮箱占用';
+
       const capacity = list
         ? `${fmtBytes(list.occupiedBytes)} / ${fmtBytes(list.capacityBytes)}`
         : '-';
@@ -382,18 +396,27 @@ window.__ModuleLoader__.load({
               ? '容量已用 80% 以上，请注意'
               : '';
 
+      // 口径说明：三种情况完全不同，不能共用一句文案
+      const capNote = isBaiduBackend
+        ? list?.capacityUsedByAccount !== null && list?.capacityUsedByAccount !== undefined
+          ? `ⓘ 分母是整个网盘账号的总容量；账号已用 ${fmtBytes(list.capacityUsedByAccount)}（含与本插件无关的文件）`
+          : 'ⓘ 分母是整个网盘账号的总容量（含与本插件无关的文件）'
+        : list?.capacityExact === true
+          ? 'ⓘ 分母是服务端返回的真实容量'
+          : 'ⓘ 仅统计本插件占用（QQ 不提供 QUOTA 接口，真实用量请查网页版）';
+
       return h(
         'div',
         null,
         h(
           'div',
           { style: S.card },
-          h('h2', { style: S.h2 }, '邮箱占用'),
+          h('h2', { style: S.h2 }, capTitle),
           h(
             'div',
             { style: S.row },
             h('span', { style: { fontSize: '13px' } }, capacity),
-            h('span', { style: S.note }, 'ⓘ 仅统计本插件占用（QQ 不提供 QUOTA 接口，真实用量请查网页版）'),
+            h('span', { style: S.note }, capNote),
           ),
           list && list.capacityBytes > 0
             ? h(
