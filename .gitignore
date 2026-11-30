@@ -48,3 +48,8 @@ desktop.ini
 # 临时调试脚本（以 _ 开头的一次性验证脚本，不提交）
 test/_*.mjs
 _*.mjs
+test/_placeholder.md
+
+# npm pack 产物
+*.tgz
+
