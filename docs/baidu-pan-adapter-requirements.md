@@ -432,18 +432,42 @@ sidecar（几 KB）同理走这条路径（见 FR-3）。
 
 ## 9. 落地顺序建议
 
-改动分三次提交，出问题好定位：
-
-| 步骤 | 内容 | 依赖 | 风险 |
+| 步骤 | 内容 | 依赖 | 状态 |
 |---|---|---|---|
-| **1** | 修 `VolumeSlicingWriter` 内存放大 | 无 | 低 — ✅ **已完成**（`5228d77`） |
-| **2** | 跳过不可压缩数据的压缩 | 无 | 低（行为不变，只变速度） |
-| **3** | 加密层（整包 AES-GCM） | 步骤 1（共用「直接写 fd」结构） | 中（改变归档格式，需处理兼容） |
-| **4** | 百度 adapter 本体 | 步骤 1–2（否则大分卷 OOM/极慢） | 中 |
-| **5** | UI + 配置项 | 步骤 4 | 低 |
+| **1** | 修 `VolumeSlicingWriter` 内存放大 | 无 | ✅ **已完成**（`5228d77`） |
+| **2** | 跳过不可压缩数据的压缩 | 无 | ⏳ 待做（单独分支） |
+| **3** | 加密层（整包 AES-GCM） | 步骤 1 | ⏳ 待做 |
+| **4** | 百度 adapter 本体 | 步骤 1 | ✅ **已完成**（见下） |
+| **5** | UI + 配置项 | 步骤 4 | ⏳ 部分（配置项已通，UI 待做） |
 
-**步骤 1–2 与百度无关**，是现在就该做的独立优化，且能立刻惠及 qqmail 后端。
-步骤 1 已落地；步骤 2 仍未做（[lib/archive.js](../lib/archive.js) 里没有任何 `level` / `compressionMethod` / STORE 逻辑）。
+### 步骤 4 已完成的内容
+
+| 文件 | 说明 |
+|---|---|
+| [lib/http.js](../lib/http.js) | 百度 HTTP 传输层：errno 归一、令牌惰性刷新、限流退避 |
+| [lib/storage/baidupan.js](../lib/storage/baidupan.js) | 13 个契约方法全部实现 |
+| [lib/storage/index.js](../lib/storage/index.js) | 工厂登记 `baidupan` |
+| [lib/settings.js](../lib/settings.js) | `baiduCredentials()` / `saveBaiduCredentials()` / `clearBaiduCredentials()` |
+| [lib/index.js](../lib/index.js) | 按 `storageKind` 分流注入百度凭据 |
+| [test/baidupan-adapter.mjs](../test/baidupan-adapter.mjs) | 离线契约测试 **69 项** |
+| [test/baidupan-e2e.mjs](../test/baidupan-e2e.mjs) | 真实环境端到端 **33 项** |
+
+**验证结果**：离线 430 项 + 真实端到端 33 项，**全部通过**。
+
+### 实现中踩到并修正的两个真 bug
+
+1. **锁互斥失效**（严重）：最初按 `lock-<nonce>.json` 分文件写锁，
+   于是不同机器写不同文件名、永不冲突，锁完全失效。
+   → 改为**固定单一文件名** `lock.json`，互斥才成立。
+
+2. **令牌刷新死锁**：24h 保护逻辑写成「距上次刷新 <24h 就跳过」，
+   把「token 临期必须刷新」也挡住了，导致永远刷不成。
+   → 改为只有「token 仍健康（未进刷新窗口）」时才受 24h 保护。
+
+### 步骤 5 剩余部分（UI）
+
+adapter 已可用，但 `client/client.js` 的设置页仍是邮箱表单。
+需要按 `storageKind` 分支，为百度提供「授权」按钮 + 设备码展示。
 
 > **注意步骤 1 只解决了打包侧**。传输路径还有 1× 放大（TC-2 末段），
 > 所以「步骤 1 已完成」并不等于「2 GiB 卷可以放心用」——要上 2 GiB 得先把 `put`/`get` 改成流式，

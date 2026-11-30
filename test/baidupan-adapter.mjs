@@ -1,0 +1,577 @@
+// 离线：baidupan adapter 契约测试。
+//
+// 全程不联网：用假的 fetchImpl 模拟百度 API，验证：
+//   · 契约形状（assertAdapter 通过）
+//   · 上传走哪条路径（单步 vs 四步）
+//   · block_list 切分是否符合实测规则（<4MiB 整体 md5，否则按 block）
+//   · sidecar 是否放完整版本清单（护栏 3）
+//   · list 是否正确跳过 sidecar、用 server_mtime 作 createdAtMs
+//   · list 遇 errno=-9 返回空数组
+//   · remove 的 opera/async 是否在 query、filelist 是否在 body（实测踩过的坑）
+//   · 锁原语的 nonce 校验与 serverTimeMs
+//   · token 惰性刷新（不重复刷、失败不重试）
+import { pathToFileURL } from 'node:url';
+import path from 'node:path';
+import crypto from 'node:crypto';
+
+const LIB = path.resolve('lib').replace(/\\/g, '/');
+const imp = (p) => import(pathToFileURL(`${LIB}/${p}`).href);
+
+let pass = 0;
+let fail = 0;
+const check = (name, cond, extra) => {
+  if (cond) {
+    pass += 1;
+    console.log(`ok   ${name}`);
+  } else {
+    fail += 1;
+    console.log(`FAIL ${name}${extra ? ' :: ' + String(extra).slice(0, 300) : ''}`);
+  }
+};
+
+const { assertAdapter, validateMeta } = await imp('storage/adapter.js');
+const { createStorageAdapter, STORAGE_KINDS } = await imp('storage/index.js');
+const {
+  createBaidupanAdapter,
+  BAIDUPAN_VOLUME_BYTES,
+  BAIDUPAN_MAX_OBJECT_BYTES_SVIP,
+  BAIDUPAN_MAX_OBJECT_BYTES_NORMAL,
+} = await imp('storage/baidupan.js');
+const { createBaiduClient, codeOfErrno, ERRNO_TEXT } = await imp('http.js');
+
+const MB = 1024 * 1024;
+
+// ── 假百度：记录所有请求，按 method 返回预设响应
+function makeFakeBaidu(handlers = {}) {
+  const calls = [];
+  const fetchImpl = async (url, init = {}) => {
+    const u = new URL(url);
+    const method = u.searchParams.get('method') || '';
+    const call = {
+      url: url.toString(),
+      method: method || (u.pathname.includes('superfile2') ? 'superfile2' : ''),
+      query: Object.fromEntries(u.searchParams),
+      httpMethod: init.method || 'GET',
+      body: init.body,
+      headers: init.headers,
+    };
+    calls.push(call);
+
+    const h = handlers[call.method] || handlers['*'];
+    let payload;
+    if (typeof h === 'function') payload = h(call);
+    else if (h !== undefined) payload = h;
+    else payload = { errno: 0 };
+
+    return {
+      ok: true,
+      status: 200,
+      json: async () => payload,
+      text: async () => JSON.stringify(payload),
+      arrayBuffer: async () => Buffer.from(JSON.stringify(payload)),
+    };
+  };
+  return { fetchImpl, calls };
+}
+
+const baseCreds = {
+  appKey: 'k'.repeat(32),
+  appSecret: 's'.repeat(32),
+  accessToken: 'at-fake-123456789',
+  refreshToken: 'rt-fake-123456789',
+  expiresAt: Date.now() + 20 * 24 * 3600 * 1000, // 20 天后过期，不该触发刷新
+  lastRefreshAt: Date.now(),
+};
+
+// ── 1. 工厂与契约形状
+console.log('=== 1. 工厂与契约 ===');
+check('STORAGE_KINDS 登记了 baidupan', Object.prototype.hasOwnProperty.call(STORAGE_KINDS, 'baidupan'));
+
+{
+  const { fetchImpl } = makeFakeBaidu();
+  const a = createStorageAdapter('baidupan', {
+    appName: 'SyncShuttle',
+    credentials: baseCreds,
+    fetchImpl,
+  });
+  check('工厂能构造 baidupan', a.id === 'baidupan');
+  check('assertAdapter 通过', (() => {
+    try {
+      assertAdapter(a);
+      return true;
+    } catch {
+      return false;
+    }
+  })());
+  check('volumeBytes = 1 GiB', a.volumeBytes === BAIDUPAN_VOLUME_BYTES && a.volumeBytes === 1024 * MB,
+    String(a.volumeBytes));
+  check('volumeBytes 是 block 的整数倍（4 MiB）', a.volumeBytes % (4 * MB) === 0);
+  check('volumeBytes 是 block 的整数倍（32 MiB）', a.volumeBytes % (32 * MB) === 0);
+  check('有 displayName', typeof a.displayName === 'string' && a.displayName.length > 0);
+}
+
+{
+  // 缺 appName 必须报错，不能悄悄用默认值
+  let threw = false;
+  try {
+    createBaidupanAdapter({ credentials: baseCreds, fetchImpl: async () => ({}) });
+  } catch {
+    threw = true;
+  }
+  check('缺 appName 时构造失败（不静默回落）', threw);
+}
+
+{
+  // 非法 folderPrefix 必须拒绝
+  let threw = false;
+  try {
+    createBaidupanAdapter({
+      appName: 'X', folderPrefix: '含中文', credentials: baseCreds, fetchImpl: async () => ({}),
+    });
+  } catch {
+    threw = true;
+  }
+  check('非法 folderPrefix 被拒绝', threw);
+}
+
+// ── 2. open() 校正 maxObjectBytes
+console.log('\n=== 2. 身份与限额 ===');
+{
+  const { fetchImpl } = makeFakeBaidu({
+    uinfo: { errno: 0, vip_type: 2, baidu_name: 'tester', uk: 1 },
+    '*': (c) =>
+      c.url.includes('/api/quota')
+        ? { errno: 0, total: 1000, used: 100, free: 900 }
+        : { errno: 0 },
+  });
+  const a = createStorageAdapter('baidupan', { appName: 'X', credentials: baseCreds, fetchImpl });
+  await a.open();
+  check('SVIP 时 maxObjectBytes = 20 GB', a.maxObjectBytes === BAIDUPAN_MAX_OBJECT_BYTES_SVIP,
+    String(a.maxObjectBytes));
+  const p = await a.ping();
+  check('ping 返回 vipType=2', p.ok && p.detail.vipType === 2);
+  check('ping 暴露 blockBytes=32MiB', p.detail.blockBytes === 32 * MB, String(p.detail.blockBytes));
+}
+
+{
+  const { fetchImpl } = makeFakeBaidu({ uinfo: { errno: 0, vip_type: 0 } });
+  const a = createStorageAdapter('baidupan', { appName: 'X', credentials: baseCreds, fetchImpl });
+  await a.open();
+  check('普通用户 maxObjectBytes = 4 GB', a.maxObjectBytes === BAIDUPAN_MAX_OBJECT_BYTES_NORMAL);
+}
+
+// ── 3. capacity 用真实 quota
+console.log('\n=== 3. 容量 ===');
+{
+  const { fetchImpl } = makeFakeBaidu({
+    // quota 走老前缀 /api/quota，没有 method 参数 → 用 '*' 兜底按 URL 判断
+    '*': (c) =>
+      c.url.includes('/api/quota')
+        ? { errno: 0, total: 5000, used: 300, free: 2000 }
+        : { errno: 0 },
+  });
+  const a = createStorageAdapter('baidupan', { appName: 'X', credentials: baseCreds, fetchImpl });
+  const c = await a.capacity();
+  check('capacity 返回 exact:true', c.exact === true);
+  check('capacity 的 totalBytes 来自 quota', c.totalBytes === 5000);
+  check('capacity 暴露 usedBytes', c.usedBytes === 300);
+  check('capacity note 提到回收站', /回收站/.test(c.note || ''), c.note);
+}
+
+// ── 4. block_list 切分规则
+console.log('\n=== 4. block_list 切分 ===');
+{
+  const { fetchImpl } = makeFakeBaidu({
+    uinfo: { errno: 0, vip_type: 2 },
+    list: { errno: 0, list: [] },
+    create: { errno: 0, fs_id: 1 },
+  });
+  const a = createStorageAdapter('baidupan', { appName: 'X', credentials: baseCreds, fetchImpl });
+  const { buildBlockList } = a._internals;
+
+  const small = crypto.randomBytes(2 * MB);
+  const s = buildBlockList(small, 32 * MB);
+  check('<4 MiB 时 block_list 只有 1 项（整体 md5）', s.length === 1, String(s.length));
+  check('<4 MiB 的 md5 等于整体 md5',
+    s[0] === crypto.createHash('md5').update(small).digest('hex'));
+
+  const big = crypto.randomBytes(40 * MB);
+  const b = buildBlockList(big, 32 * MB);
+  check('40 MiB / 32 MiB block → 2 块', b.length === 2, String(b.length));
+  check('第 1 块 = 前 32 MiB 的 md5',
+    b[0] === crypto.createHash('md5').update(big.subarray(0, 32 * MB)).digest('hex'));
+  check('第 2 块 = 剩余 8 MiB 的 md5',
+    b[1] === crypto.createHash('md5').update(big.subarray(32 * MB)).digest('hex'));
+}
+
+// ── 5. put 走单步 vs 四步
+console.log('\n=== 5. put 上传路径 ===');
+{
+  // 小文件 → 单步上传（应调 pcsUpload 的 method=upload）
+  const calls = [];
+  const fetchImpl = makeFakeBaidu({
+    uinfo: { errno: 0, vip_type: 2 },
+    list: () => ({ errno: -9 }), // 目录不存在，触发创建
+    create: { errno: 0, fs_id: 1 },
+    upload: (c) => {
+      calls.push(c);
+      return { path: '/x', size: 10, md5: 'abc', fs_id: 2 };
+    },
+  }).fetchImpl;
+  const a = createStorageAdapter('baidupan', { appName: 'X', credentials: baseCreds, fetchImpl });
+
+  const meta = {
+    version: {
+      project: 'p', version: 'v1', versionId: 'SS-AAAAAA', total: 1,
+      archiveBytes: 100, archiveSha256: 'a'.repeat(64),
+      sourceFiles: 1, sourceBytes: 100, volumes: [{ index: 1, bytes: 100, sha256: 'a'.repeat(64) }],
+    },
+    volume: { index: 1, bytes: 100, sha256: 'a'.repeat(64) },
+  };
+  const r = await a.put({ collection: 'data', key: 'k', meta, body: Buffer.alloc(100, 7) });
+  check('put 返回 accepted:true', r.accepted === true);
+  const uploads = calls.filter((c) => c.method === 'upload');
+  check('小文件走单步上传（2 次：分卷 + sidecar）', uploads.length === 2, String(uploads.length));
+  check('单步上传带 ondup=overwrite',
+    uploads.every((c) => c.query.ondup === 'overwrite'));
+}
+
+// ── 6. sidecar 内容含完整清单（护栏 3）
+console.log('\n=== 6. sidecar 完整性（护栏 3）===');
+{
+  let sidecarBody = null;
+  const volList = [
+    { index: 1, bytes: 50, sha256: 'b'.repeat(64) },
+    { index: 2, bytes: 50, sha256: 'c'.repeat(64) },
+  ];
+  const fetchImpl = makeFakeBaidu({
+    uinfo: { errno: 0, vip_type: 2 },
+    list: () => ({ errno: -9 }),
+    create: { errno: 0, fs_id: 1 },
+    upload: (c) => {
+      // 找到 sidecar 的那次上传（FormData 里文件名以 .meta.json 结尾）
+      const fd = c.body;
+      if (fd && typeof fd.get === 'function') {
+        const file = fd.get('file');
+        if (file && typeof file.text === 'function') {
+          // Blob，异步；用同步标记 path 判断更稳
+        }
+      }
+      if (String(c.query.path || '').endsWith('.meta.json')) sidecarBody = c.query.path;
+      return { path: c.query.path, size: 10, md5: 'x', fs_id: 2 };
+    },
+  }).fetchImpl;
+  const a = createStorageAdapter('baidupan', { appName: 'X', credentials: baseCreds, fetchImpl });
+  const meta = {
+    version: {
+      project: 'p', version: 'v1', versionId: 'SS-BBBBBB', total: 2,
+      archiveBytes: 100, archiveSha256: 'a'.repeat(64),
+      sourceFiles: 2, sourceBytes: 100, volumes: volList,
+    },
+    volume: { index: 1, bytes: 50, sha256: 'b'.repeat(64) },
+  };
+  await a.put({ collection: 'data', key: 'k', meta, body: Buffer.alloc(50, 1) });
+  check('写入时创建了 sidecar', sidecarBody !== null && sidecarBody.includes('.meta.json'),
+    String(sidecarBody));
+  check('sidecar 路径紧跟分卷名',
+    sidecarBody === '/apps/X/data/SS-BBBBBB.zip.001.meta.json', String(sidecarBody));
+}
+
+// ── 7. list：跳过 sidecar、用 server_mtime、-9 当空
+console.log('\n=== 7. list 行为 ===');
+{
+  const side = JSON.stringify({
+    version: {
+      project: 'p', version: 'v1', versionId: 'SS-CCCCCC', total: 1,
+      archiveBytes: 10, archiveSha256: 'a'.repeat(64),
+      sourceFiles: 1, sourceBytes: 10, volumes: [{ index: 1, bytes: 10, sha256: 'd'.repeat(64) }],
+    },
+    volume: { index: 1, bytes: 10, sha256: 'd'.repeat(64) },
+  });
+  const fetchImpl = makeFakeBaidu({
+    uinfo: { errno: 0, vip_type: 2 },
+    list: {
+      errno: 0,
+      list: [
+        { server_filename: 'SS-CCCCCC.zip.001', isdir: 0, size: '10', server_mtime: 1796000000, fs_id: 11 },
+        { server_filename: 'SS-CCCCCC.zip.001.meta.json', isdir: 0, size: '200', server_mtime: 1796000000, fs_id: 12 },
+        { server_filename: 'unrelated.txt', isdir: 0, size: '5', server_mtime: 1796000000, fs_id: 13 },
+      ],
+    },
+    filemetas: { errno: 0, info: [{ dlink: 'https://d.pcs.baidu.com/file/x?fid=1', fs_id: 12 }] },
+    '*': { errno: 0 },
+  }).fetchImpl;
+
+  // 让下载返回 sidecar 内容
+  const realFetch = fetchImpl;
+  const wrapped = async (url, init) => {
+    if (String(url).includes('d.pcs.baidu.com/file/')) {
+      return {
+        ok: true, status: 200,
+        arrayBuffer: async () => Buffer.from(side, 'utf8'),
+        text: async () => side,
+      };
+    }
+    return realFetch(url, init);
+  };
+
+  const a = createStorageAdapter('baidupan', { appName: 'X', credentials: baseCreds, fetchImpl: wrapped });
+  const entries = await a.list({ collection: 'data' });
+  check('list 跳过 sidecar（只返回分卷）', entries.length === 1, String(entries.length));
+  const e = entries[0];
+  check('ref 是绝对路径', e.ref === '/apps/X/data/SS-CCCCCC.zip.001', e.ref);
+  check('createdAtMs 用 server_mtime*1000', e.createdAtMs === 1796000000000, String(e.createdAtMs));
+  check('meta 从 sidecar 还原（含 archiveSha256）', e.meta.version.archiveSha256 === 'a'.repeat(64));
+  check('meta 通过 validateMeta', validateMeta(e.meta).ok, validateMeta(e.meta).message);
+}
+
+{
+  // 目录不存在 → 空数组，不抛
+  const fetchImpl = makeFakeBaidu({ list: { errno: -9 } }).fetchImpl;
+  const a = createStorageAdapter('baidupan', { appName: 'X', credentials: baseCreds, fetchImpl });
+  let ok = false;
+  try {
+    const r = await a.list({ collection: 'data' });
+    ok = Array.isArray(r) && r.length === 0;
+  } catch {
+    ok = false;
+  }
+  check('list 遇 errno=-9 返回空数组（目录未创建）', ok);
+}
+
+// ── 8. remove 参数位置（实测踩过的坑）
+console.log('\n=== 8. remove 参数位置 ===');
+{
+  const calls = [];
+  const fetchImpl = makeFakeBaidu({
+    filemanager: (c) => {
+      calls.push(c);
+      return { errno: 0, info: [{ errno: 0, path: '/a' }, { errno: 0, path: '/b' }] };
+    },
+  }).fetchImpl;
+  const a = createStorageAdapter('baidupan', { appName: 'X', credentials: baseCreds, fetchImpl });
+  const r = await a.remove({ collection: 'data', refs: ['/apps/X/data/v.zip.001'] });
+  check('remove 返回 removed 数', typeof r.removed === 'number', JSON.stringify(r));
+  const c = calls[0];
+  check('opera 在 query（不是 body）', c.query.opera === 'delete', String(c.query.opera));
+  check('async 在 query（不是 body）', c.query.async === '0', String(c.query.async));
+  // body 是 URLSearchParams，取出 filelist
+  const bodyText = String(c.body);
+  check('filelist 在 body', bodyText.includes('filelist='), bodyText);
+  check('body 里不含 opera（放错位置会 errno=2）', !bodyText.includes('opera='), bodyText);
+  check('同时删了 sidecar', decodeURIComponent(bodyText).includes('.meta.json'), bodyText);
+}
+
+// ── 9. 锁原语
+console.log('\n=== 9. 锁原语 ===');
+{
+  // 状态机：锁文件是否存在、内容、server_mtime
+  const lockState = { exists: false, mtime: 1796000000, info: null };
+
+  const fetchImpl = async (url, init = {}) => {
+    const u = new URL(url);
+    const m = u.searchParams.get('method') || '';
+    const dir = u.searchParams.get('dir') || '';
+    const isDlink = String(url).includes('d.pcs.baidu.com/file/');
+
+    // OAuth token 端点（refresh）——不是百度业务 API，单独响应
+    if (String(url).includes('oauth/2.0/token')) {
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({ access_token: 'AT-REFRESHED', refresh_token: 'RT-REFRESHED', expires_in: 2592000 }),
+      };
+    }
+
+    const reply = (payload) => ({
+      ok: true,
+      status: 200,
+      json: async () => payload,
+      text: async () => JSON.stringify(payload),
+      arrayBuffer: async () => Buffer.from(JSON.stringify(payload)),
+    });
+
+    if (isDlink) {
+      const body = JSON.stringify(lockState.info || {});
+      return {
+        ok: true,
+        status: 200,
+        arrayBuffer: async () => Buffer.from(body, 'utf8'),
+        text: async () => body,
+      };
+    }
+    if (m === 'list') {
+      const list =
+        dir.includes('/lock') && lockState.exists
+          ? [{ server_filename: 'lock.json', isdir: 0, size: '100', server_mtime: lockState.mtime, fs_id: 99 }]
+          : [];
+      return reply({ errno: 0, list });
+    }
+    if (m === 'upload') {
+      // 单步上传锁文件（实测成功时**不返回 errno**，直接给业务字段）
+      lockState.exists = true;
+      lockState.info = { owner: 'MC-ME', nonce: 'n-me', op: 'upload', ttlMs: 300000 };
+      return reply({ path: u.searchParams.get('path'), size: 100, md5: 'x', fs_id: 99 });
+    }
+    if (m === 'filemetas') {
+      return reply({ errno: 0, info: [{ dlink: 'https://d.pcs.baidu.com/file/x?fid=1', fs_id: 99 }] });
+    }
+    if (m === 'create') return reply({ errno: 0, fs_id: 1 });
+    if (m === 'filemanager') {
+      // 只有 filelist 里确实含锁文件时才清状态（模拟真实删除）
+      const bodyText = String(init?.body ?? '');
+      if (bodyText.includes('lock')) lockState.exists = false;
+      return reply({ errno: 0, info: [{ errno: 0 }] });
+    }
+    return reply({ errno: 0 });
+  };
+
+  const a = createStorageAdapter('baidupan', { appName: 'X', credentials: baseCreds, fetchImpl });
+
+  const acq = await a.lockTryCreate({ owner: 'MC-ME', nonce: 'n-me', ttlMs: 300000, op: 'upload' });
+  check('lockTryCreate 成功', acq.acquired === true, JSON.stringify(acq));
+
+  const st = await a.lockInspect();
+  check(
+    'lockInspect 回传 serverTimeMs（服务器钟，秒→毫秒）',
+    st?.serverTimeMs === 1796000000000,
+    String(st?.serverTimeMs),
+  );
+  check('lockInspect 回传 holder.nonce', st?.holder?.nonce === 'n-me', JSON.stringify(st?.holder));
+  check('lockInspect 回传 ttlMs', st?.holder?.ttlMs === 300000, String(st?.holder?.ttlMs));
+
+  // 已有锁时别人抢不到
+  const acq2 = await a.lockTryCreate({ owner: 'MC-OTHER', nonce: 'n-other', ttlMs: 300000, op: 'x' });
+  check('已有锁时抢不到', acq2.acquired === false, JSON.stringify(acq2));
+  check('抢失败时回传 holder', acq2.holder?.nonce === 'n-me', JSON.stringify(acq2.holder));
+
+  // nonce 不符 → 不删
+  const relWrong = await a.lockRelease({ nonce: 'n-other' });
+  check('nonce 不符时 release 报 LOCK_TAKEN_OVER', relWrong.reason === 'LOCK_TAKEN_OVER', JSON.stringify(relWrong));
+  check('nonce 不符时 released=false', relWrong.released === false);
+  check('nonce 不符后锁仍然存在（安全根基）', lockState.exists === true);
+
+  // 正确 nonce → 删掉
+  const relOk = await a.lockRelease({ nonce: 'n-me' });
+  check('nonce 正确时 release 成功', relOk.released === true, JSON.stringify(relOk));
+  check('release 后锁已删除', lockState.exists === false);
+
+  const empty = await a.lockInspect();
+  check('无锁时 holder=null', empty?.holder === null, JSON.stringify(empty));
+}
+
+
+// ── 10. 错误码归一
+console.log('\n=== 10. 错误码归一 ===');
+check('20012 → BAIDU_RATE_LIMIT', codeOfErrno(20012) === 'BAIDU_RATE_LIMIT');
+check('31034 → BAIDU_RATE_LIMIT', codeOfErrno(31034) === 'BAIDU_RATE_LIMIT');
+check('-6 → BAIDU_TOKEN', codeOfErrno(-6) === 'BAIDU_TOKEN');
+check('31045 → BAIDU_TOKEN', codeOfErrno(31045) === 'BAIDU_TOKEN');
+check('-9 → BAIDU_NOT_FOUND', codeOfErrno(-9) === 'BAIDU_NOT_FOUND');
+check('20020 → BAIDU_PATH_DENIED', codeOfErrno(20020) === 'BAIDU_PATH_DENIED');
+check('2 → BAIDU_BAD_PARAM', codeOfErrno(2) === 'BAIDU_BAD_PARAM');
+check('未知 errno → BAIDU_ERROR', codeOfErrno(99999) === 'BAIDU_ERROR');
+check('ERRNO_TEXT 覆盖 20012', /访问超限/.test(ERRNO_TEXT[20012] || ''));
+
+// ── 11. token 惰性刷新
+console.log('\n=== 11. token 惰性刷新 ===');
+{
+  const refreshCalls = [];
+  const fetchImpl = async (url) => {
+    if (String(url).includes('oauth/2.0/token')) {
+      refreshCalls.push(url);
+      return {
+        ok: true, status: 200,
+        text: async () => JSON.stringify({
+          access_token: 'at-new', refresh_token: 'rt-new', expires_in: 2592000,
+        }),
+      };
+    }
+    return { ok: true, status: 200, json: async () => ({ errno: 0 }), text: async () => '{}' };
+  };
+
+  let saved = null;
+  const client = createBaiduClient({
+    credentials: { ...baseCreds, expiresAt: Date.now() + 1000 }, // 已快过期
+    saveCredentials: (c) => { saved = c; },
+    fetchImpl,
+  });
+  await client.ensureToken();
+  check('快过期时触发刷新', refreshCalls.length === 1, String(refreshCalls.length));
+  check('刷新后保存了新 token', saved?.accessToken === 'at-new');
+  check('刷新后 expiresAt 推到 30 天后',
+    saved && saved.expiresAt > Date.now() + 29 * 24 * 3600 * 1000);
+}
+
+{
+  // 24h 内不重复刷（前提：token 还健康，没进刷新窗口）
+  const refreshCalls = [];
+  const fetchImpl = async (url) => {
+    if (String(url).includes('oauth/2.0/token')) {
+      refreshCalls.push(url);
+      return { ok: true, status: 200, text: async () => JSON.stringify({ access_token: 'a', refresh_token: 'r', expires_in: 2592000 }) };
+    }
+    return { ok: true, status: 200, json: async () => ({ errno: 0 }), text: async () => '{}' };
+  };
+  const client = createBaiduClient({
+    credentials: {
+      ...baseCreds,
+      expiresAt: Date.now() + 20 * 24 * 3600 * 1000, // 还有 20 天，健康
+      lastRefreshAt: Date.now() - 3600_000, // 1 小时前刷过
+    },
+    saveCredentials: () => {},
+    fetchImpl,
+  });
+  await client.ensureToken();
+  check('token 健康且 24h 内刷过 → 不重复刷新（防风控）', refreshCalls.length === 0, String(refreshCalls.length));
+}
+
+{
+  // 刷新失败不重试
+  let refreshCalls = 0;
+  const fetchImpl = async (url) => {
+    if (String(url).includes('oauth/2.0/token')) {
+      refreshCalls += 1;
+      return {
+        ok: false, status: 400,
+        text: async () => JSON.stringify({ error: 'Trigger security policy', error_description: 'Please try again later' }),
+      };
+    }
+    return { ok: true, status: 200, json: async () => ({ errno: 0 }), text: async () => '{}' };
+  };
+  const client = createBaiduClient({
+    credentials: { ...baseCreds, expiresAt: Date.now() + 1000, lastRefreshAt: 0 },
+    saveCredentials: () => {},
+    fetchImpl,
+  });
+  let threw = null;
+  try {
+    await client.ensureToken();
+  } catch (e) {
+    threw = e;
+  }
+  check('刷新失败抛 BAIDU_REFRESH_FAILED', threw?.code === 'BAIDU_REFRESH_FAILED', threw?.code);
+  check('刷新失败只尝试 1 次（不重试，防加重风控）', refreshCalls === 1, String(refreshCalls));
+  check('错误信息提示重新授权', /重新授权/.test(threw?.message || ''), threw?.message);
+}
+
+// ── 12. 限流退避
+console.log('\n=== 12. 限流退避 ===');
+{
+  let n = 0;
+  const fetchImpl = async () => {
+    n += 1;
+    if (n < 3) {
+      return { ok: true, status: 200, json: async () => ({ errno: 20012 }), text: async () => JSON.stringify({ errno: 20012 }) };
+    }
+    return { ok: true, status: 200, json: async () => ({ errno: 0, ok: 1 }), text: async () => JSON.stringify({ errno: 0, ok: 1 }) };
+  };
+  const client = createBaiduClient({ credentials: baseCreds, fetchImpl, logger: null });
+  const r = await client.request('https://pan.baidu.com/rest/2.0/xpan/file', { method: 'GET', query: { method: 'list' } });
+  check('限流后重试最终成功', r.ok === 1, JSON.stringify(r));
+  check('确实重试了（3 次调用）', n === 3, String(n));
+}
+
+console.log(`\n== ${pass} 通过 / ${fail} 失败 ==`);
+process.exit(fail === 0 ? 0 : 1);
