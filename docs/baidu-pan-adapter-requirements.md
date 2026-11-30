@@ -1,8 +1,10 @@
 # 百度网盘 Adapter 需求文档
 
-> 状态：**需求冻结，待落地**。
+> 状态：**需求冻结，待落地**。**2026-11-30 已完成全部关键闸门实机实测** →
+> 结果见 [baidu-pan-live-test-results.md](baidu-pan-live-test-results.md)。
+> 四条闸门全部通过，方案可行；配额实测为 **1.4 万次/小时**，不是文档说的 10 次/小时。
 > 本文档是给新会话直接实施用的，**自包含**——不依赖任何历史对话。
-> 前置调研与实测证据见 [baidu-pan-api-research.md](baidu-pan-api-research.md) 与 [baidu-pan-adapter-feasibility.md](baidu-pan-adapter-feasibility.md)。
+> 前置调研见 [baidu-pan-api-research.md](baidu-pan-api-research.md) 与 [baidu-pan-adapter-feasibility.md](baidu-pan-adapter-feasibility.md)。
 
 ---
 
@@ -38,7 +40,7 @@
 | **跨模式签发也能并存** | A 用设备码、B 用授权码，互不干扰 | 授权方式可自由选择 |
 | **设备码模式不能绕过 RT 一次性** | 该页关于 RT 的表述与授权码模式**逐字相同** | 它只解决「免浏览器授权」，不解决凭据轮换 |
 | **部分加密无效** | ZIP 魔数 `PK\x03\x04` 有 N 个（N=文件数）散落各卷；文件名每个出现 2 次（本地头 + 中央目录） | 只加密首卷/尾卷/加前缀字节**全部无效**，必须整包加密 |
-| **内存放大根因已定位且已验修复** | `VolumeSlicingWriter` 每卷 concat 两份整卷 → 峰值 ≈ 2× 单卷；改为直接写 fd 后增长为 0 | 解锁大分卷 |
+| **内存放大根因已定位且已验修复** | `VolumeSlicingWriter` 每卷 concat 两份整卷 → 峰值 ≈ 2× 单卷；改为直接写 fd 后增长恒定为 ~60 MiB | 解锁大分卷（打包侧） |
 | **deflate 是不压缩数据的瓶颈** | level 6 只有 66 MiB/s，level 0 有 1162 MiB/s（17×），体积仅差 0.01 MiB | 大分卷必须配「跳过压缩」否则极慢 |
 | **AES-256-GCM 很快** | 加密 1503 MiB/s / 解密 1546 MiB/s，体积膨胀 0% | 加密不是性能瓶颈 |
 
@@ -46,21 +48,37 @@
 
 ---
 
-## 2. 未决闸门（落地前必须先测）
+## 2. 闸门状态（2026-11-30 全部实测完成）
 
-这四条文档没给确定答案。**任何一条不通，需求要改**。
+**四条闸门全部通过。** 详细数据见 [baidu-pan-live-test-results.md](baidu-pan-live-test-results.md)。
 
-| # | 闸门 | 怎么测 | 不通的应对 |
+| # | 闸门 | 结果 | 实测数据 |
 |---|---|---|---|
-| **1** | 「个人使用」应用的实际频率配额 | 连调 20 次 `list`，看第 11 次是否 `errno 20012` | 若真是 10 次/小时 → **方案不可行**，转 SMB/对象存储 |
-| **2** | Node 直下 40 MB+ 是否受「>50 MB 禁浏览器下载」限制 | 上传 100 MB，Node `fetch` dlink 下载 | 若被拦 → 大分卷不可行，退回小卷或需服务端代理 |
-| **4** | `create` 的 `rtype=3` 覆盖语义 | 同名路径重复 `create` | 若不通 → 重试逻辑要改，可能产生重复对象 |
-| **5** | SVIP 特权在 API 上是否真生效 | 用 SVIP 账号查 `vip_type` 是否 `2`；试 32 MB block 上传 | 若不生效 → 只能按 4 MB block / 4 GB 单文件设计，请求数 ×8 |
+| **1** | 频率配额 | ✅ **通过** | 串行 60 次 × 2s 全成功；**并发 100 次零失败，4 次/秒 ≈ 1.4 万次/小时**。不是 10 次/小时 |
+| **2** | dlink 下载 | ✅ 通过 | Range 返回 **206**，`Content-Range` 正确；UA **不强制**（node/curl 也 200） |
+| **4** | `rtype=3` 覆盖 | ✅ 可用 | 同名路径重复 create 成功 |
+| **5** | SVIP 特权 | ✅ **确认生效** | `vip_type=2`，**32 MiB block 被接受**（40 MiB 文件切 32+8 两块上传成功） |
 
-**闸门 1 是决定性的。** 令牌障碍已排除，成败全看配额。
+> 编号跳过 3 是历史原因：原「闸门 3 = 令牌能否多链并存」已实测通过，移入 §1；
+> 编号不重排，以免与之前的讨论记录对不上。
+
+### 配额不再是风险，新瓶颈是带宽
+
+实测上行 **4–5 MiB/s**、下行 **2.04 MiB/s**。传 1 GiB 约需 3.5 分钟——
+**这是现在的真实瓶颈**，配额反而有巨大余量（1.4 万次/小时 vs 259 次/GiB）。
+
+### 实测推翻/修正的 5 个认知（实施时必须按实测来）
+
+| 项 | 文档/原设计 | **实测** |
+|---|---|---|
+| `filemetas` 返回字段 | `list` 数组 | ⚠️ **`info` 数组** |
+| `filemanager` 参数位置 | 未明说 | ⚠️ **`opera`/`async` 必须在 query**，`filelist` 在 body。放错位置报 `errno=2` |
+| 云端 md5 | 「可用于校验」 | ⚠️ **连 32 位 hex 都不是**（实测含字母 `i`），**完全不可用于校验** |
+| `/apps/{appname}` 限制 | 「只能访问该目录」 | ⚠️ **只约束写操作**；`list` 能列全盘（实测 `/` 下 283 个目录） |
+| UA 强制 | 「必须 `pan.baidu.com`」 | ⚠️ 实测不强制，但**仍应固定发送** |
 
 补充：`20012`（访问超限）、`31034`（命中频控）、`9013`（上传频率控制）是三个不同的限流信号，
-实测时记录**原始 errno**，别看 HTTP 状态码——百度业务错误都在 body 里，HTTP 经常返 200。
+实测**均未触发**。
 
 ---
 
@@ -75,9 +93,9 @@
 | `open()` / `close()` | 无状态 | HTTP 无长连接，`close()` 空实现 |
 | `ping()` | `GET /rest/2.0/xpan/nas?method=uinfo` | 顺带取 `vip_type`，决定 block 大小 |
 | `put({collection,key,meta,body})` | `precreate` → `locateupload` → `superfile2`×N → `create` | 不返回 ref，不承诺可读 |
-| `get({collection,ref})` | `meta` 取 dlink → `GET dlink&access_token` | 必须带 `User-Agent: pan.baidu.com` |
-| `list({collection})` | `GET /rest/2.0/xpan/file?method=list&dir=...` | `server_mtime` → `createdAtMs` |
-| `remove({collection,refs})` | `filemanager?opera=delete&async=0` | 批量，按**路径** |
+| `get({collection,ref})` | `list` 拿 `fs_id` → **`filemetas`（读 `info` 字段）** 拿 dlink → GET | 必须带 `User-Agent: pan.baidu.com`（虽不强制但固定发送）；dlink **不含 token，需手动拼** |
+| `list({collection})` | `GET /rest/2.0/xpan/file?method=list&dir=...` | `server_mtime` → `createdAtMs`；**`errno=-9` 当空数组**（目录未创建） |
+| `remove({collection,refs})` | `POST filemanager?**opera=delete&async=0 在 query**`，`filelist` 在 body | ⚠️ 参数位置错了报 `errno=2`；批量，按**路径** |
 | `lockTryCreate` | lock 目录下 `create`+`isdir=1`+`rtype=0` | 冲突即失败 = 原子创建 |
 | `lockInspect` | `list` 锁目录，目录名 + `server_mtime` | 必须回传 `serverTimeMs` |
 | `lockRenew` | 删旧目录 + 建新目录 | 非原子，靠 nonce 回读兜底 |
@@ -119,12 +137,24 @@ sidecar 本身很小（几 KB），用**单步上传**（`method=upload`，上�
 
 ### FR-4 令牌管理（必需）
 
-- 每台机器**独立保存自己的** `refresh_token`（多链并存已验证，无需互相搬运）
-- `access_token` 有效期 30 天，过期前主动刷新
-- 刷新是危险临界区：**先写盘新 RT，用原子写**，防「服务端已轮换、客户端未收到」窗口
-  - 现有 [lib/util.js](../lib/util.js) 的 `writeFileAtomic` 可复用
-- 凭据放 `$DSH_HOME/sync-shuttle/credentials.json`（权限 600），**绝不进 `cordis.patch.yml`**
-- 需要保存：`appKey`、`appSecret`、`accessToken`、`refreshToken`、`accessTokenExpiresAt`
+**实测结论（2026-11-30）**：
+
+- **首次授权必须手动**（设备码 / 授权码都需真人在浏览器确认），这一步无法自动化，是设计使然
+- **续期完全自动**：`grant_type=refresh_token` 纯 HTTP，实测 196 ms，无需任何交互
+- **刷新有频率限制**：连续第 3 次刷新触发 `Trigger security policy`，等 180 s 仍未解除
+  → **必须惰性刷新，禁止每次请求前都刷**
+- **旧 refresh_token 刷新后仍可用**（可复用），所以两台机器可各自持有独立 rt
+
+实现要求：
+
+1. **惰性刷新**：只在 `accessTokenExpiresAt - now < 3 天` 时刷新（30 天有效期，提前 3 天足够）
+2. **硬性保险**：记录 `lastRefreshAt`，24 小时内不重复刷新
+3. **刷新成功后立即原子写盘**（复用 [lib/util.js](../lib/util.js) 的 `writeFileAtomic`），
+   防「服务端已轮换、客户端未收到」窗口
+4. **刷新失败不要重试**（重试会加重风控）——直接报错，提示用户在设置页重新授权
+5. 每台机器**独立保存自己的** `refresh_token`（多链并存已验证，无需互相搬运）
+6. 凭据放 `$DSH_HOME/sync-shuttle/credentials.json`（权限 600），**绝不进 `cordis.patch.yml`**
+7. 需要保存：`appKey`、`appSecret`、`accessToken`、`refreshToken`、`accessTokenExpiresAt`、`lastRefreshAt`
 
 ### FR-5 配置项（必需）
 
@@ -164,50 +194,106 @@ readOnly: false
 
 ## 4. 技术约束
 
-### TC-1 `volumeBytes` 要大（1–2 GB）
+### TC-1 `volumeBytes` 统一取 1 GiB（普通用户与 SVIP 不分档）
 
-与 qqmail **反向**：qqmail 瓶颈是单对象硬上限（51 MiB）所以卷要小；百度瓶颈是**调用次数**所以卷要大。
+**先纠正一个容易搞反的因果关系**：请求数主要由 `总字节 / block 大小` 决定，
+`volumeBytes` 只贡献**每卷固定开销**（precreate + create + sidecar ≈ 3 次）。
+而普通 ↔ SVIP 的 block 差异是 **8 倍**，量级远大于卷大小的影响。
 
-两个独立杠杆，别混：
+两个杠杆必须分开看：
 
-| 杠杆 | 作用 |
-|---|---|
-| `volumeBytes` 调大 | 减少**分卷数** → 省 precreate/locateupload/create/sidecar 固定开销 |
-| block 调大（SVIP） | 减少**每卷块数** → 省 superfile2 请求数 |
-
-一个 2 GB 分卷的请求数：
-
-| 身份 | block | 请求数 |
+| 杠杆 | 作用 | 影响幅度 |
 |---|---|---|
-| SVIP | 32 MB | 1+1+**64**+1+1 = **68** |
-| 普通 | 4 MB | 1+1+**512**+1+1 = **516** |
+| block 大小（4 MiB / 32 MiB） | 减少 `superfile2` 分片请求数 | **主导**，8× |
+| `volumeBytes` 调大 | 减少分卷数 → 省每卷 3 次固定开销 + sidecar 数 | 次要，普通用户 ~22%，SVIP ~73% |
 
-**但 TC-1 依赖 TC-2 先修好**（内存）和 TC-3（跳过压缩），否则 1–2 GB 分卷会 OOM 且极慢。
+传输 **1 GiB**（= 1073741824 B）数据。每卷固定开销 = precreate 1 + create 1 + sidecar 1 = 3 次
+（`locateupload` 一次运行只需 1 次，可缓存复用，不计入每卷）：
 
-### TC-2 必须先修内存放大（阻塞项）
+| 组合 | 分卷数 | 分片请求 | 固定开销 | 合计 |
+|---|---|---|---|---|
+| 普通用户 · 1 GiB 卷（4 MiB block） | 1 | 256 | 3 | **259** |
+| SVIP · 1 GiB 卷（32 MiB block） | 1 | 32 | 3 | **35** |
+| 普通用户 · 40 MiB 卷（4 MiB block） | 26 | 256 | 78 | **334** |
+| SVIP · 40 MiB 卷（32 MiB block） | 26 | 51 | 78 | **129** |
 
-`lib/archive.js` 的 `VolumeSlicingWriter`（[L104–L154](../lib/archive.js#L104-L154)）当前实现：
+> **注意 SVIP 那一行的 51 而不是 52**：40 MiB = 41.94 MB，不是 32 MiB 的整数倍。
+> 前 25 卷每卷 `ceil(41.94/32) = 2` 块 = 50 块，最后一卷只剩 24 MiB = 1 块，共 51 块。
+> 更关键的是那 26 个「第 2 块」各自只有 8 MiB 数据，却各占**一整次** `superfile2` 请求——
+> 配额按请求数计费，这种半空块纯亏。这是小卷在百度侧独有的额外损失，qqmail 没有
+> （那边 1 卷 = 1 封邮件，不存在块对齐）。
+> 普通用户的 40 MiB 恰好是 4 MiB 的 **10 倍整**，所以**没有**块浪费，这也解释了
+> 为什么普通用户放大卷只省固定开销那点（334 → 259）。
+>
+> 结论：**`volumeBytes` 取 block 大小的整数倍**很重要。1 GiB 配 4 MiB / 32 MiB 天然对齐。
 
-```js
-while (this.pendingLen >= this.volumeBytes) {
-  const all = Buffer.concat(this.pending);        // 复制 1：整卷
-  const take = all.subarray(0, this.volumeBytes);
-  const rest = all.subarray(this.volumeBytes);
-  this.#flush(take);
-  this.pending = rest.length ? [Buffer.from(rest)] : [];  // 复制 2：整卷
-}
-```
+> ⚠️ **更正**：本文档早期版本写过「百度瓶颈是调用次数所以卷要大」，只说对了一小半。
+> **配额问题靠调卷大小解决不了，只能靠调 block 大小解决**；而 block 大小由 `vip_type` 决定，
+> 所以 `vip_type` 仍然要查——但目的是选 block，不是选卷。
+>
+> 看表可知：普通用户放大卷只省 **75 次（334→259，22%）**，SVIP 省 **94 次（129→35，73%）**。
+> 绝对值相近（75 vs 94），但 SVIP 基数小所以比例悬殊。两者在「10 次/小时」面前都不够看。
+>
+> **另一点**：SVIP 下 40 MiB 卷的第 2 块只有 8 MiB（41.94 − 32），
+> 却要占满**一整次** `superfile2` 请求。配额货币是「请求数」不是「字节数」，
+> 所以这种「半空块」纯亏——1 GiB 卷配 32 MiB block 无此问题（每块都是满 32 MiB）。
 
-**实测**：内存增长 ≈ `2.02 × volumeBytes + 75 MiB`。
+**决策：`volumeBytes` 作为 adapter 常量返回 1 GiB，普通用户与 SVIP 一致，不按 `vip_type` 分档。**
 
-| volumeBytes | 峰值增长 |
-|---|---|
-| 160 MiB | 397 MiB |
-| 512 MiB | ~1112 MiB |
-| 2048 MiB | **~4222 MiB** |
+理由：
+- 只有在「1 GiB 卷 + 全用 4 MiB block」这个组合下，才**完全不需要**在选卷时查 `vip_type`，
+  简化了一个必须联网的分支；
+- 若真实约束是「上传 10w 次/天」（errno 9013），`100000 / 259 ≈` **386 GiB/天**，够用；
+- 若真实约束是「10 次/小时」，259 和 35 都过不了——那么 1 GiB / 2 GiB / 40 MiB 全部无意义，
+  **必须先过闸门 1**（§10）。
 
-**已验证的修复**：按「当前卷剩余空位」切 chunk，`fs.writeSync(fd, buf, offset, take)` 直接落盘，
-永不构造整卷 Buffer。实测各尺寸下**增长均为 0**，且产出仍是合法 zip（`testArchive` 通过）。
+`vip_type` 的唯一用途：adapter 内部决定 block 大小（`vip_type === 2` 用 32 MiB，否则 4 MiB）。
+**且仅当闸门 1 通过后才值得实现**——闸门 1 不过，这个优化没有意义。
+
+**1 GiB 相比 40 MiB 卷的三个真实好处**（都与配额无关，但确有价值）：
+- 100 GiB 只有约 100 个对象（40 MiB 时是 2560 个），`listall` 的 `limit` 上限 10000，分页压力小；
+- 每个分卷都要一个 `<分卷>.meta.json`，1 GiB 卷把 sidecar 数减到 **1/26**；
+- 卷 = block 整数倍 → SVIP 不再出现「8 MiB 数据占一次满请求」的半空块。
+
+**代价见 TC-2（内存）、TC-1a（重试粒度）、TC-1b（小卷边界）。**
+
+### TC-1a 重试粒度变粗（1 GiB 卷的代价）
+
+[lib/upload.js:28](../lib/upload.js#L28) `MAX_RETRY_PER_VOLUME = 3`，重试以**整卷**为粒度。
+1 GiB 卷失败一次要重传 256 个 block。这是选 1 GiB 的真实代价，不是选 2 GiB 的论据。
+
+**缓解（百度 adapter 内应实现）**：`precreate` 返回的 `block_list` 就是「还缺哪些 block 的序号」，
+重试时只补缺块，不要重传整卷。`create` 成功后 `block_list` 用于确认完整性。
+
+### TC-1b 小卷边界（任何 `volumeBytes` 都要处理）
+
+文档同时写了 `31299 首片<4MB` 和「不支持空文件上传」。归档的**最后一卷**经常只有几百 KB，
+四步流程必然失败。
+
+**要求**：`body.length < 4 MB` 时降级走单步上传
+`POST https://<UPLOAD_HOST>/rest/2.0/pcs/file?method=upload`（上限 2 GB）。
+sidecar（几 KB）同理走这条路径（见 FR-3）。
+
+### TC-2 必须先修内存放大（阻塞项）——**已修复，见 5228d77**
+
+`lib/archive.js` 的 `VolumeSlicingWriter` 旧实现在切片时连续 `Buffer.concat` 两次，
+内存增长 ≈ `2.02 × volumeBytes + 75 MiB`（160 MiB → 397 MiB；2048 MiB → **~4222 MiB**）。
+
+**已修复**（提交 `5228d77`「fix(archive): 消除分卷切片的内存放大」）：
+按「当前卷剩余空位」切 chunk，`fs.writeSync(fd, buf, offset, take)` 直接落盘，永不构造整卷 Buffer。
+实测 16/40/80/160/512 MiB 卷，峰值增长**恒定约 58–63 MiB，与卷大小无关**，
+产出仍是合法 zip，且**新旧代码产出分卷逐字节完全相同**（纯内存优化，格式零变化）。
+
+**但传输路径还有 1× 放大未解决（1 GiB 卷 = 峰值 +1 GiB）**，与 `vip_type` 无关：
+
+- [lib/upload.js:388](../lib/upload.js#L388) `const body = await fs.promises.readFile(vol.file);`
+  → 整卷读入内存再交给 `storage.put`（契约传的就是完整 Buffer，见
+  [lib/storage/adapter.js:45](../lib/storage/adapter.js#L45)）
+- [lib/download.js:165-166](../lib/download.js#L165-L166) `storage.get(...)` 拿回整个 content，L205 `fs.writeFileSync(file, content)`
+- [lib/storage/qqmail.js:310](../lib/storage/qqmail.js#L310) `if (body.length > adapter.maxObjectBytes)` 也要求先有完整 Buffer
+
+本机实测可用内存 **5115 MB** → 1 GiB 卷可行，**2 GiB 卷很紧张**。这也是取 1 GiB 而非 2 GiB 的直接理由。
+（`mergeVolumes` 是流式的，`buildDir` 在 upload 的 finally 里清理，都不构成额外放大。）
 
 ### TC-3 必须跳过不可压缩数据的压缩（阻塞项）
 
@@ -323,7 +409,10 @@ while (this.pendingLen >= this.volumeBytes) {
 | 删除不释放容量 | 容量会被回收站吃满，撞 `-10` | UI 明确提示；`capacity()` 用 quota 真实值 |
 | 只能访问 `/apps/{appname}` | 无法做通用网盘同步 | 设计上接受，只做应用专属目录 |
 | 空文件不支持上传 | `.gitkeep` 之类会失败 | 跳过 0 字节文件并记录 |
-| 单文件上限 4 GB（普通）/ 20 GB（SVIP）+ block ≤1024 | 超大目录要切多卷 | `volumeBytes` 取 1–2 GB |
+| 单文件上限 4 GB（普通）/ 20 GB（SVIP）+ block ≤1024 | 超大目录要切多卷 | `volumeBytes` 统一取 **1 GiB**（见 TC-1） |
+| 1 GiB 卷重传代价 | 单卷失败要重传 256 个 block | adapter 内按 `precreate` 的 `block_list` 补缺块（TC-1a） |
+| 传输路径 1× 内存放大 | 1 GiB 卷 = 峰值 +1 GiB，2 GiB 卷有 OOM 风险 | 取 1 GiB 不取 2 GiB；如需 2 GiB 先改成流式 `put`（TC-2） |
+| 尾卷常 < 4 MB | `31299 首片<4MB` / 不支持空文件 | 降级走单步上传（TC-1b） |
 | 内容审核 | 违规内容可能被删 → 缺卷 | 清单机制能**检测**并拒绝下载，不会静默损坏 |
 | 令牌并发刷新 | 多实例互相踢 | 单点 token 管理；已验证多链并存，风险低 |
 | 合规 | 《使用规范》禁止共享会员权益、搭建迁移工具 | 只做「用户同步自己的文件」；不走非官方接口 |
@@ -347,27 +436,74 @@ while (this.pendingLen >= this.volumeBytes) {
 
 | 步骤 | 内容 | 依赖 | 风险 |
 |---|---|---|---|
-| **1** | 修 `VolumeSlicingWriter` 内存放大 | 无 | 低（纯 bug 修复，可独立回滚） |
+| **1** | 修 `VolumeSlicingWriter` 内存放大 | 无 | 低 — ✅ **已完成**（`5228d77`） |
 | **2** | 跳过不可压缩数据的压缩 | 无 | 低（行为不变，只变速度） |
 | **3** | 加密层（整包 AES-GCM） | 步骤 1（共用「直接写 fd」结构） | 中（改变归档格式，需处理兼容） |
 | **4** | 百度 adapter 本体 | 步骤 1–2（否则大分卷 OOM/极慢） | 中 |
 | **5** | UI + 配置项 | 步骤 4 | 低 |
 
 **步骤 1–2 与百度无关**，是现在就该做的独立优化，且能立刻惠及 qqmail 后端。
+步骤 1 已落地；步骤 2 仍未做（[lib/archive.js](../lib/archive.js) 里没有任何 `level` / `compressionMethod` / STORE 逻辑）。
+
+> **注意步骤 1 只解决了打包侧**。传输路径还有 1× 放大（TC-2 末段），
+> 所以「步骤 1 已完成」并不等于「2 GiB 卷可以放心用」——要上 2 GiB 得先把 `put`/`get` 改成流式，
+> 而 `put`/`get` 是**契约的一部分**（[lib/storage/adapter.js:45](../lib/storage/adapter.js#L45)
+> 传完整 Buffer），改它等于改契约，影响 qqmail 后端。所以本轮明确**不为百度改契约**，取 1 GiB。
 
 ---
 
 ## 10. 给实施者的第一件事
 
-**先跑闸门 1**，零代码，半天：
+**先跑闸门 1**，零代码，半天。
+
+探测脚本已就绪：`test/_baidu-gate.mjs`（在 `.gitignore` 的 `_*.mjs` 规则内，不提交）。
+**全程只读**（只调 `uinfo` / `quota` / `list` / `listall` / `meta` / dlink 下载），
+不做任何 `precreate` / 上传 / 删除。
 
 ```powershell
-# 用已授权的 token 连调 20 次 list，观察第几次开始报 20012
-# 需要时可用 test/_baidu-oauth.mjs 获取 token（该脚本在 .gitignore 内）
+# 1) 给 token（二者任一）
+$env:BAIDU_ACCESS_TOKEN  = "..."     # 已有 token，最省事
+# 或
+$env:BAIDU_APP_KEY       = "..."
+$env:BAIDU_APP_SECRET    = "..."
+node test/_baidu-gate.mjs auth       # 授权码模式换 token，落盘到 tmp-baidu-gate/token.json
+
+# 2) 闸门 1：频率配额
+node test/_baidu-gate.mjs probe                 # 默认 20 次、间隔 6s
+node test/_baidu-gate.mjs probe --count=60 --interval=2   # 加压试探真实上限
+
+# 3) 闸门 5 + 容量 + 分页
+node test/_baidu-gate.mjs quota
+
+# 4) 闸门 2：dlink 下载与 Range
+node test/_baidu-gate.mjs download --path=/apps/<appname>/somefile.bin
 ```
 
-token 获取与多链验证脚本 `test/_baidu-oauth.mjs` 已存在（`auth A --device` / `auth B` / `run`）。
-其中 `run` 跑的多链矩阵**已经跑过并通过**，不需要重跑。
+### 结果怎么读（重要）
+
+脚本会**区分「限流」和「其它错误」**，只有 `20012 / 31034 / 9013 / 20011` 才算配额信号：
+
+| 输出 | 含义 |
+|---|---|
+| 「N 次全部成功」 | 不是 10 次/小时 → **闸门 1 通过**，可继续加压 |
+| 「第 ≤10 次被限流」 | 10 次/小时量级确认 → 闸门 1 **不通过**，方案需重新设计 |
+| 「第 N(>10) 次被限流」 | 有上限但不是 10 次/小时，按次数与间隔估算窗口 |
+| 「**探测无效**：errno=-6 / 31045」 | token 失效，**不是配额结论**，重跑 auth |
+| 「**探测无效**：errno=20013」 | 应用无该接口权限，需上线审核 |
+| 「**探测无效**：errno=20020」 | 路径越界，`--dir` 只能是 `/apps/{appname}` |
+
+⚠️ 最容易踩的坑：早期版本的脚本把「token 无效」误判成「配额不足」，
+会得出**完全相反**的结论。现在这类 errno 一律走「探测无效」分支，不下配额结论。
+
+`quota` 命令还顺带验证两件事：
+- **`/api/quota` 对第三方应用是否可用**（不可用则 `capacity()` 只能退回手填基线，与 qqmail 同构）；
+- **`listall` 的返回字段**，确认 `md5` 是「云端哈希」而非真实 MD5。
+
+`download` 命令对 dlink 发三次请求（HEAD+正确 UA / HEAD+错误 UA / Range），
+用来判断：UA 校验是否强制、是否支持断点续传、大文件是否被拦。
+
+> token 获取与多链验证脚本 `test/_baidu-oauth.mjs` 也在，支持 `auth A --device` / `run` / `whoami`。
+> 其中 `run` 跑的多链矩阵**已经跑过并通过**，不需要重跑。
 
 闸门 1 不通 → 本文档后半部分作废，转而评估 SMB 或对象存储。
 闸门 1 通过 → 按 §9 顺序开工。

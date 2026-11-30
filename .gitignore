@@ -12,6 +12,10 @@ projects.json.bak-*
 cred.txt
 test-cred.txt
 sync-shuttle-cred.txt
+# 百度网盘 token（诊断脚本产物，含 access_token / refresh_token）
+baidu-token.json
+*token.json
+device_code.json
 
 # 日志
 logs/

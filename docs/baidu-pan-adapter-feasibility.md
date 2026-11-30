@@ -12,14 +12,15 @@
 
 | 术语 | 英文 / 字段 | 是什么 | 谁决定 | 量级 |
 |---|---|---|---|---|
-| **分卷** | `volumeBytes` | 把 ZIP 切成几个**独立对象**存到远端；拼回即标准 `.zip` | **adapter 常量**，由我们定 | qqmail 40 MiB；百度建议 1–2 GB |
-| **block** | `block_list` / `partseq` | **单个对象**上传时，百度接口在内部把它切成若干块逐块传输 | **百度接口固定**，按会员身份 | 普通 4 MB；会员 16 MB；超会 32 MB |
+| **分卷** | `volumeBytes` | 把 ZIP 切成几个**独立对象**存到远端；拼回即标准 `.zip` | **adapter 常量**，由我们定 | qqmail 40 MiB；百度 **1 GiB**（普通/SVIP 不分档，见 §3） |
+| **block** | `block_list` / `partseq` | **单个对象**上传时，百度接口在内部把它切成若干块逐块传输 | **百度接口固定**，按会员身份 | 普通 4 MB；会员 16 MB；超会 32 MB（文档原话用 MB，可理解为 MiB） |
 
 关键关系：
 
 ```
-一个分卷（volumeBytes，1–2 GB）
+一个分卷（volumeBytes，取 1 GiB）
   └── 由百度按 block 大小切成 N 块 → N 次 superfile2 请求
+        普通 4 MB → 256 块；SVIP 32 MB → 32 块
 ```
 
 - 分卷数影响**远端对象数**、`list()` 条目数、sidecar 文件数
@@ -80,8 +81,8 @@
 |---|---|---|---|
 | `open/close` | OAuth token 就绪 / 无状态 | 易 | HTTP 无长连接，`close` 空实现即可 |
 | `ping` | `GET /rest/2.0/xpan/nas?method=uinfo` | 易 | 顺带拿 `vip_type`（2 = SVIP），用于决定 block 大小 |
-| `volumeBytes` | 常量，建议 **1–2 GB** | 易 | ⚠️ 与 qqmail 反向：qqmail 要小，百度要大，见 §3 |
-| `maxObjectBytes` | **20 GB**（SVIP）/ 4 GB（普通） | 易 | 运行时按 `vip_type` 取，不能写死 |
+| `volumeBytes` | 常量 **1 GiB** | 易 | ⚠️ 与 qqmail 反向：qqmail 要小，百度要大；但收益被高估过，见 §3 |
+| `maxObjectBytes` | **20 GB**（SVIP）/ 4 GB（普通） | 易 | 运行时按 `vip_type` 取，不能写死。注意这是**百度侧单文件上限**，与 `volumeBytes` 无绑定关系；取 1 GiB 卷时它永远不触发 |
 | `put` | `precreate` → `locateupload` → `superfile2`×N → `create` | **中** | 四步链路 + block_list 的 MD5 计算，见 §4.1 |
 | `get` | `meta` 取 dlink → `GET dlink &access_token` | 中 | 必须带 `User-Agent: pan.baidu.com`，否则 `31326` 防盗链 |
 | `list` | `GET /xpan/file?method=list&dir=...` | 易 | `server_mtime` 是服务器时钟 → 满足契约要求 3 |
@@ -105,39 +106,42 @@
 
 ---
 
-## 3. 一个反直觉的调参结论：`volumeBytes` 要往大里设
+## 3. 一个反直觉的调参结论：`volumeBytes` 取 1 GiB，但收益被高估过
 
-这是本次评估最有实操价值的一条。
+> ⚠️ **本节已修订**。早期版本说「百度瓶颈是调用次数所以卷要大，1–2 GB」，
+> 方向对但**幅度夸大了**。精确的请求数模型见
+> [baidu-pan-adapter-requirements.md](baidu-pan-adapter-requirements.md) TC-1，这里只留结论。
 
 | | qqmail | 百度网盘 |
 |---|---|---|
 | 瓶颈在哪 | **单个对象有硬上限**（51 MiB） | **调用次数有硬上限**（频率 + 每日次数） |
-| 所以 `volumeBytes` 应该 | **小**（40 MiB，贴着上限留余量） | **大**（1–2 GB） |
-| 调大的收益 | — | 分卷数减少 → `precreate`/`create`/`list`/`meta`/sidecar 调用次数按体积摊薄 |
+| 所以 `volumeBytes` 应该 | **小**（40 MiB，贴着上限留余量） | **大**（取 **1 GiB**，普通与 SVIP 不分档） |
+| 调大的收益 | — | 分卷数减少 → 每卷 3 次固定开销（precreate/create/sidecar）被摊薄，sidecar 数同步下降 |
 
-这是两个**独立**的杠杆，别搞混：
+这是两个**独立**的杠杆，量级完全不同：
 
-- **`volumeBytes` 调大** → 减少**分卷数** → 省掉每卷固定开销（precreate / locateupload / create / sidecar）
-- **block 调大**（SVIP）→ 减少**每个分卷内的块数** → 省掉 superfile2 请求数
+- **block 调大**（SVIP 32 MiB）→ 减少每个分卷内的块数 → 省掉 `superfile2` 请求数，**8 倍差距，主导项**
+- **`volumeBytes` 调大** → 减少**分卷数** → 每 GiB 数据 SVIP 省 73%、普通用户省 22%，**次要项**
 
-粗略算一下一个 **2 GB 分卷**：
+为了把两个杠杆的贡献分开，先固定总量 **1 GiB** 看 SVIP 侧（32 MiB block）：
 
-| 身份 | block | 一个 2 GB 分卷的请求数 |
-|---|---|---|
-| SVIP | 32 MB | 1 `precreate` + 1 `locateupload` + **64** `superfile2` + 1 `create` + 1 sidecar = **68** |
-| 普通用户 | 4 MB | 1 + 1 + **512** + 1 + 1 = **516** |
+- 按 **1 GiB 一个分卷**切：`superfile2` 32 次 + 固定开销 3 次 = **35 次**
+- 按 qqmail 的 **40 MiB** 切：**26 个分卷**。且 40 MiB = 41.94 MB，不是 32 MiB 的整数倍 →
+  前 25 卷每卷 `ceil(41.94/32) = 2` 块 = 50 块，最后一卷只剩 24 MiB = 1 块，共 **51 块**；
+  加固定开销 26 × 3 = 78，共 **129 次** —— 是单个 1 GiB 卷的 **3.7 倍**。
+  块数从 32 涨到 51 的原因是：40 MiB 装不下整数个 32 MiB 块，每卷必须开第 2 块，
+  而那 26 个「第 2 块」各只有 8 MiB 数据、却各占**一整次** `superfile2` 请求。
+  配额按请求数计费，半空块纯亏；qqmail 侧不存在这个问题（1 卷 = 1 封邮件，没有块对齐）。
 
-差的 7.6 倍**全部来自 block 大小**，跟 `volumeBytes` 无关。
+普通用户侧（4 MiB block）就没有块浪费：40 MiB 恰好是 4 MiB 的 **10 倍整**，
+所以放大卷只省固定开销 —— 1 GiB **334 → 259 次，省 22%**。
+同口径换总量到 2 GiB：单卷 `512 + 3 = 515`，40 MiB 卷 `512 + 52×3 = 668`，
+仍然只差固定开销那一块。**普通用户的瓶颈永远是 512 个块，卷怎么切都改不了。**
 
-再看 `volumeBytes` 的影响（同为 SVIP 32 MB block、总量 2 GB）：
-
-- 按 1–2 GB 切：**1 个分卷** ≈ 68 次
-- 按 qqmail 的 40 MiB 切：**51 个分卷**，每卷的固定开销（precreate+locateupload+create+sidecar ≈ 4 次）+ 2 块数据自亏 ≈ **300+ 次**
-
-所以两个杠杆要**一起用**：`volumeBytes` 拉大解决「卷太多」，block 拉大解决「块太多」。
+差的 7.6 倍（SVIP vs 普通）**全部来自 block 大小**，跟 `volumeBytes` 无关。
 
 > 注意：分卷数也不能无限拉大 —— 受「分片（block）数量不得超过 1024 个」约束，
-> 普通用户 4 MB × 1024 = 4 GB，超会 32 MB × 1024 = 32 GB（但文档单文件上限是 20 GB，取小者）。
+> 普通用户 4 MiB × 1024 = **4 GiB**，超会 32 MiB × 1024 = **32 GiB**（但文档单文件上限是 20 GB，取小者）。
 > 详见 [baidu-pan-api-research.md](baidu-pan-api-research.md) §E。
 
 反过来说，`lib/paths.js` 里的 `volumeGapMs`（片间间隔 600 ms）对百度是**负收益** ——
@@ -172,7 +176,9 @@ SVIP 到期那天，同一份代码必须自动退回 4 MB —— 这是硬要�
   —— 不行，那正是契约禁止的「每版本只写一份清单」，删掉它就全丢了。
   **必须每卷一份**。这是用调用次数换可靠性，不能省。
 
-结论：`volumeBytes` 取大值这件事在本项目里权重更高 —— 它同时降低分卷数和 sidecar 数。
+结论：`volumeBytes` 取大值确实同时降低分卷数和 sidecar 数，但**别指望它解决配额**——
+1 GiB 数据对普通用户只省 22% 请求。真正的杠杆是 block 大小（8×），而它由 `vip_type` 决定。
+取 1 GiB 而非 2 GiB 的直接理由是**内存**（传输路径还有 1× 放大，见 requirements TC-2）。
 
 ### 4.3 删除进回收站，容量永远不释放 —— 这条会真的咬人
 
