@@ -94,13 +94,13 @@
 | `ping()` | `GET /rest/2.0/xpan/nas?method=uinfo` | 顺带取 `vip_type`，决定 block 大小 |
 | `put({collection,key,meta,body})` | `precreate` → `locateupload` → `superfile2`×N → `create` | 不返回 ref，不承诺可读 |
 | `get({collection,ref})` | `list` 拿 `fs_id` → **`filemetas`（读 `info` 字段）** 拿 dlink → GET | 必须带 `User-Agent: pan.baidu.com`（虽不强制但固定发送）；dlink **不含 token，需手动拼** |
-| `list({collection})` | `GET /rest/2.0/xpan/file?method=list&dir=...` | `server_mtime` → `createdAtMs`；**`errno=-9` 当空数组**（目录未创建） |
-| `remove({collection,refs})` | `POST filemanager?**opera=delete&async=0 在 query**`，`filelist` 在 body | ⚠️ 参数位置错了报 `errno=2`；批量，按**路径** |
+| `list({collection})` | `GET /rest/2.0/xpan/file?method=list&dir=...` | `server_mtime` → `createdAtMs`；**`errno=-9` 当空数组**（目录未创建）；**必须用 `start` 翻页**，见 FR-3a |
+| `remove({collection,refs})` | `POST filemanager?**opera=delete&async=0 在 query**`，`filelist` 在 body | ⚠️ 参数位置错了报 `errno=2`；批量，按**路径**；**必须分批**，见 FR-3a |
 | `lockTryCreate` | lock 目录下 `create`+`isdir=1`+`rtype=0` | 冲突即失败 = 原子创建 |
 | `lockInspect` | `list` 锁目录，目录名 + `server_mtime` | 必须回传 `serverTimeMs` |
 | `lockRenew` | 删旧目录 + 建新目录 | 非原子，靠 nonce 回读兜底 |
 | `lockRelease` | `filemanager?opera=delete` | **nonce 不符绝不删** |
-| `capacity()` | `GET /api/quota` | 返回整账号容量，`exact: false` |
+| `capacity()` | `GET /api/quota` | 返回整账号容量，**`exact: true`**（`/api/quota` 对第三方应用可用，实测返回真实 total/used/free） |
 
 契约三条硬性要求必须满足（详见 adapter.js 头注释）：
 
@@ -134,6 +134,75 @@
 不是只放这一卷的。这样删到只剩 1 卷仍知道该有几卷——这是「护栏 3」。
 
 sidecar 本身很小（几 KB），用**单步上传**（`method=upload`，上限 2 GB），不要走四步流程。
+
+### FR-3a 列表与批量接口的边界（必需，2026-11-30 实测）
+
+三个边界都反直觉，且都会造成**静默数据问题**而非报错：
+
+#### 1. `list` 不翻页会静默丢卷
+
+`list` **忽略 `limit`**（在 283 条的目录上测 1/2/5/100/1000，返回条数全是 283），
+且**不返回 `has_more` / `cursor`** —— 那是 `listall` 的字段，文档混在一起写了。
+
+只发一次请求就拿全的假设只在对象数少于返回上限时成立，超了**静默丢尾**，
+表现为「卷莫名其妙少了」而不是报错。
+
+唯一可靠的模式是 `start` 递增，靠"本页条数是否达到阈值"判断有无下一页：
+
+```js
+let start = 0;
+for (;;) {
+  const page = await list(dir, start, 1000);
+  all.push(...page);
+  if (page.length < 1000) break;  // 短页即末页
+  start += page.length;
+}
+```
+
+正常目录（对象数 < 1000）只发 1 次请求，无额外开销。
+
+#### 2. `filemetas` 批量最多 100 个 fs_id
+
+| 个数 | 结果 |
+|---|---|
+| 100 | ✅ |
+| **101** | ❌ `errno=3`（参数错误），HTTP 仍 200 |
+| 450 | ❌ HTTP 414 Request-URI Too Large |
+
+**阈值是 id 个数，不是 URL 长度**：101 个时 URL 才 2091 字节就已失败。
+两个附带坑：**重复 id 会被去重**（10 个相同 id 只回 2 条，测上限必须用不同 id）；
+**空数组 `fsids=[]` 返回 `errno=2`**（必须先短路）。
+
+#### 3. `remove` 必须分批，不能一次提交全部路径
+
+40/52/72 个路径都成功过，**没找到硬上限**，但真实遇到过一次 52 个路径的
+**HTTP 500**（响应体是 nginx 的 HTML 错误页，非 JSON），原样重试即成功。
+
+问题在于：一次提交全部路径时，一次偶发 500 会让整个清理失败、**旧版本永远删不掉**。
+所以按 20 个一批 + 单批重试一轮，失败只跳过该批不连累其它批。
+
+返回值必须只数**确实删掉的分卷**（从响应 `info[].path` 取集合比对），
+不能把 `<分卷>.meta.json` 也算进去——否则 `removed` 虚高。
+
+#### 4. 请求数：不要每卷读一次 sidecar
+
+`readSidecar()` 如果内部再 `list` 一次目录，N 卷的 `list()` 就是 `1 + 3N` 次请求
+（1 list + N filemetas + N dlink）。26 卷 79 次、100 卷 301 次，卷数一多就撞配额。
+
+**优化依据**：`put()` 往每份 sidecar 里写的 `volumes` 是**完整**卷清单，
+所以同版本 N 份 sidecar 除 `savedAtMs` 和 `volume` 外完全相同
+→ 只读**最低 index 那卷**就能重建全部卷的 `bytes` / `sha256`。
+
+护栏 3 不受影响：`remove()` 是「分卷 + 自己的 sidecar」同删，剩下任一卷都带自己的 sidecar，
+按最低 index 读不会落空；真的一份都读不到时才退化为最小 meta（`total: 0`）让上层报缺卷。
+
+配合批量 `filemetas`，实测请求数变为**恒定 3 次**（1 list + 1 批量 filemetas + 每个版本 1 份 sidecar）：
+
+| 卷数 | 改造前 | 改造后 |
+|---|---|---|
+| 1 | 4 | **3** |
+| 26 | 79 | **3** |
+| 100 | 301 | **3** |
 
 ### FR-4 令牌管理（必需）
 
@@ -438,7 +507,7 @@ sidecar（几 KB）同理走这条路径（见 FR-3）。
 | **2** | 跳过不可压缩数据的压缩 | 无 | ⏳ 待做（单独分支） |
 | **3** | 加密层（整包 AES-GCM） | 步骤 1 | ⏳ 待做 |
 | **4** | 百度 adapter 本体 | 步骤 1 | ✅ **已完成**（见下） |
-| **5** | UI + 配置项 | 步骤 4 | ⏳ 部分（配置项已通，UI 待做） |
+| **5** | UI + 配置项 | 步骤 4 | ✅ **已完成**（见下） |
 
 ### 步骤 4 已完成的内容
 
@@ -449,10 +518,35 @@ sidecar（几 KB）同理走这条路径（见 FR-3）。
 | [lib/storage/index.js](../lib/storage/index.js) | 工厂登记 `baidupan` |
 | [lib/settings.js](../lib/settings.js) | `baiduCredentials()` / `saveBaiduCredentials()` / `clearBaiduCredentials()` |
 | [lib/index.js](../lib/index.js) | 按 `storageKind` 分流注入百度凭据 |
-| [test/baidupan-adapter.mjs](../test/baidupan-adapter.mjs) | 离线契约测试 **69 项** |
-| [test/baidupan-e2e.mjs](../test/baidupan-e2e.mjs) | 真实环境端到端 **33 项** |
+| [test/baidupan-adapter.mjs](../test/baidupan-adapter.mjs) | 离线契约测试 **101 项** |
+| [test/baidupan-e2e.mjs](../test/baidupan-e2e.mjs) | 真实环境端到端 **51 项** |
 
-**验证结果**：离线 430 项 + 真实端到端 33 项，**全部通过**。
+**验证结果**：离线全量 597 项 + 真实端到端 51 项，**全部通过**。
+
+### 步骤 4b 已完成：list 请求数优化（`757cae5`）
+
+原实现每卷单独读一次 sidecar，而 `readSidecar()` 内部又 list 一次目录，
+于是 N 卷的 `list()` 要发 `1 + 3N` 次请求（26 卷 79 次、100 卷 301 次），卷数一多就撞配额。
+
+三处改动（详见 FR-3a）：
+
+1. **sidecar 按版本读取**——同版本各份 sidecar 除 `savedAtMs`/`volume` 外完全相同，
+   只读最低 index 那卷即可重建全部卷的 `bytes`/`sha256`；护栏 3 不受影响。
+2. **`filemetas` 批量取 dlink**——按 100 个 fs_id 分批。
+3. **`listDir` 用 `start` 翻页**——原来写死 `limit: 1000` 且不翻页，超 1000 对象会静默丢卷（真 bug）。
+
+顺带修 `remove()`：改为 20 个一批 + 单批重试一轮，且返回值只数确实删掉的分卷
+（不把 sidecar 计入，否则 `removed` 虚高）。
+
+实测请求数变为**恒定 3 次**：
+
+| 卷数 | 改造前 | 改造后 |
+|---|---|---|
+| 1 | 4 | **3** |
+| 5 | 16 | **3** |
+| 26 | 79 | **3** |
+| 50 | 151 | **3** |
+| 100 | 301 | **3** |
 
 ### 实现中踩到并修正的两个真 bug
 
@@ -464,10 +558,22 @@ sidecar（几 KB）同理走这条路径（见 FR-3）。
    把「token 临期必须刷新」也挡住了，导致永远刷不成。
    → 改为只有「token 仍健康（未进刷新窗口）」时才受 24h 保护。
 
-### 步骤 5 剩余部分（UI）
+### 步骤 5 已完成的内容
 
-adapter 已可用，但 `client/client.js` 的设置页仍是邮箱表单。
-需要按 `storageKind` 分支，为百度提供「授权」按钮 + 设备码展示。
+| 文件 | 说明 |
+|---|---|
+| [lib/baidu-auth.js](../lib/baidu-auth.js) | 设备码授权会话（10 分钟 TTL），`startDeviceAuth()` / `pollDeviceAuth()` |
+| [lib/web-rpc.js](../lib/web-rpc.js) | `baidu.authStart` / `baidu.authPoll` / `baidu.authClear` / `baidu.tokenStatus` / `baidu.saveApp` / `baidu.appStatus` / `storage.switch` / `storage.status` |
+| [lib/settings.js](../lib/settings.js) | 运行期覆盖 `runtime-override.json`（白名单只允许 `storageKind` / `baiduAppName` / `folderPrefix`） |
+| [client/client.js](../client/client.js) | `BaiduAuthCard`（用户码+秒表+轮询）、`AppKeyForm`、`StorageCard`（设置页最上） |
+
+两个设计决定：
+
+1. **运行期切换后端**：adapter 从「构造时固定的变量」改为可替换引用（`lib/index.js` 的 `storage()`），
+   重建失败时保留旧 adapter 并回滚配置——宁可继续用旧后端，不让插件整体不可用。
+2. **AppKey 存 credentials.json 而非环境变量**：`process.env` 改动只影响当前进程、重启即丢；
+   `setx` 需重启 DSH 才继承且凭据明文进注册表。存文件（权限 600）立即生效、持久、已被 .gitignore 挡住。
+   环境变量仍保留为**回退来源**（优先级低于文件）。
 
 > **注意步骤 1 只解决了打包侧**。传输路径还有 1× 放大（TC-2 末段），
 > 所以「步骤 1 已完成」并不等于「2 GiB 卷可以放心用」——要上 2 GiB 得先把 `put`/`get` 改成流式，
