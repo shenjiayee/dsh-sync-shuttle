@@ -40,6 +40,11 @@ window.__ModuleLoader__.load({
       configRestore: 'config.restore',
       capacityGet: 'capacity.get',
       logsRead: 'logs.read',
+      // 百度后端 OAuth
+      baiduAuthStart: 'baidu.authStart',
+      baiduAuthPoll: 'baidu.authPoll',
+      baiduAuthClear: 'baidu.authClear',
+      baiduTokenStatus: 'baidu.tokenStatus',
     };
 
     const S = {
@@ -995,17 +1000,218 @@ window.__ModuleLoader__.load({
       );
     }
 
-    function SettingsTab({ settings, onSave, onTest, status }) {
+    /**
+     * 百度网盘授权卡片（设备码模式）。
+     *
+     * 流程：点「开始授权」→ 后端申请设备码 → 界面展示用户码
+     *      → 用户去网页/手机输入 → 界面每 interval 秒轮询一次 → 成功后刷新
+     *
+     * 为什么轮询在前端而不是后端长轮询：
+     *   · 授权可能要几分钟，后端长连接会占住一次 RPC
+     *   · 用户可能随时取消，前端控制节奏更容易停
+     */
+    function BaiduAuthCard({ status, onDone, call }) {
+      const [phase, setPhase] = useState('idle'); // idle | waiting | success | error
+      const [info, setInfo] = useState(null); // { userCode, verificationUrl, qrcodeContent, interval, expiresIn }
+      const [msg, setMsg] = useState(null);
+      const [elapsed, setElapsed] = useState(0);
+      const timerRef = useRef(null);
+      const tickRef = useRef(null);
+
+      const stop = useCallback(() => {
+        if (timerRef.current) {
+          clearInterval(timerRef.current);
+          timerRef.current = null;
+        }
+        if (tickRef.current) {
+          clearInterval(tickRef.current);
+          tickRef.current = null;
+        }
+      }, []);
+
+      useEffect(() => stop, [stop]);
+
+      const start = useCallback(async () => {
+        stop();
+        setPhase('waiting');
+        setMsg({ ok: true, text: '正在申请设备码…' });
+        setElapsed(0);
+
+        const r = await call(EP.baiduAuthStart);
+        if (!r.ok) {
+          setPhase('error');
+          setMsg({ ok: false, text: r.text });
+          return;
+        }
+        const v = r.value;
+        setInfo(v);
+        setMsg({ ok: true, text: `请在 5 分钟内完成授权（用户码 ${v.userCode}）` });
+
+        // 秒表（显示已等待多久）
+        const startedAt = Date.now();
+        tickRef.current = setInterval(() => {
+          setElapsed(Math.floor((Date.now() - startedAt) / 1000));
+        }, 1000);
+
+        // 按后端给的 interval 轮询（实测要求 >=5 秒）
+        const iv = Math.max(5, Number(v.interval) || 5) * 1000;
+        timerRef.current = setInterval(async () => {
+          const pr = await call(EP.baiduAuthPoll, { deviceCode: v.deviceCode });
+          if (!pr.ok) {
+            // 单次失败不立刻放弃（网络抖动），继续轮询
+            setMsg({ ok: false, text: pr.text });
+            return;
+          }
+          const pv = pr.value;
+          if (pv.state === 'success') {
+            stop();
+            setPhase('success');
+            setMsg({ ok: true, text: `授权成功，token 有效期 ${pv.token?.expiresInDays || 30} 天` });
+            onDone?.();
+          } else if (pv.state === 'expired') {
+            stop();
+            setPhase('error');
+            setMsg({ ok: false, text: pv.message || '授权已过期，请重新开始' });
+          } else {
+            setMsg({ ok: true, text: pv.message || '等待授权…' });
+          }
+        }, iv);
+      }, [call, onDone, stop]);
+
+      const cancel = useCallback(() => {
+        stop();
+        setPhase('idle');
+        setInfo(null);
+        setMsg(null);
+      }, [stop]);
+
+      const b = status?.baidu || {};
+      const configured = b.hasCredentials;
+
+      return h(
+        'div',
+        { style: S.card },
+        h('h2', { style: S.h2 }, '百度网盘授权'),
+
+        // 当前状态
+        h(
+          'div',
+          { style: { ...S.note, marginBottom: '10px' } },
+          configured
+            ? `已授权（AppName: ${b.appName || '-'}），token 剩余 ` +
+              (b.expiresAt ? `${Math.max(0, Math.round((b.expiresAt - Date.now()) / 86400000))} 天` : '未知')
+            : '未授权。需要先在百度网盘开放平台创建应用，拿到 AppKey / SecretKey。',
+        ),
+
+        // 开始授权按钮
+        phase === 'idle' || phase === 'error'
+          ? h(
+              'button',
+              { style: S.btnPrimary, onClick: start },
+              configured ? '重新授权' : '开始授权',
+            )
+          : null,
+
+        // 等待授权：展示用户码与验证地址
+        phase === 'waiting' && info
+          ? h(
+              'div',
+              { style: { marginTop: '12px' } },
+              h(
+                'div',
+                { style: { ...S.note, marginBottom: '8px' } },
+                `已等待 ${elapsed} 秒（用户码 ${info.expiresIn || 300} 秒内有效）`,
+              ),
+              h(
+                'div',
+                {
+                  style: {
+                    padding: '12px',
+                    borderRadius: '8px',
+                    background: 'var(--dsw-alias-bg-secondary, #f5f6f7)',
+                    marginBottom: '10px',
+                  },
+                },
+                h('div', { style: { fontSize: '13px', marginBottom: '6px' } }, '① 打开下面地址：'),
+                h(
+                  'div',
+                  { style: { fontSize: '13px', marginBottom: '12px', wordBreak: 'break-all' } },
+                  info.verificationUrl || 'https://openapi.baidu.com/device',
+                ),
+                h('div', { style: { fontSize: '13px', marginBottom: '6px' } }, '② 输入用户码：'),
+                h(
+                  'div',
+                  {
+                    style: {
+                      fontSize: '24px',
+                      fontWeight: 700,
+                      letterSpacing: '3px',
+                      fontFamily: 'monospace',
+                    },
+                  },
+                  info.userCode,
+                ),
+                info.qrcodeContent
+                  ? h(
+                      'div',
+                      { style: { ...S.note, marginTop: '10px', wordBreak: 'break-all' } },
+                      `或用手机扫码：${info.qrcodeContent}`,
+                    )
+                  : null,
+              ),
+              h('button', { style: S.btn, onClick: cancel }, '取消'),
+            )
+          : null,
+
+        // 成功提示
+        phase === 'success'
+          ? h(
+              'div',
+              { style: { ...S.ok, marginTop: '10px' } },
+              msg?.text || '授权成功',
+            )
+          : null,
+
+        // 普通消息
+        msg && phase !== 'success'
+          ? h('div', { style: msg.ok ? { ...S.note, marginTop: '8px' } : { ...S.err, marginTop: '8px' } }, msg.text)
+          : null,
+
+        // 说明
+        h(
+          'div',
+          { style: { ...S.note, marginTop: '12px' } },
+          'AppKey / SecretKey 在百度网盘开放平台控制台的「凭证」页，' +
+            '可以用环境变量 BAIDU_APP_KEY / BAIDU_APP_SECRET 提供（推荐，不落盘）。' +
+            '授权后 token 存在本机 credentials.json（不进配置、不进 git）。',
+        ),
+      );
+    }
+
+    function SettingsTab({ settings, onSave, onTest, status, call }) {
       const [account, setAccount] = useState('');
       const [token, setToken] = useState('');
       const [msg, setMsg] = useState(null);
       const [testing, setTesting] = useState(false);
       const [backups, setBackups] = useState(null);
 
+      // 存储后端决定「连接方式」卡片：
+      //   qqmail   → 邮箱地址 + 授权码（下面这段原样保留）
+      //   baidupan → OAuth 授权（设备码）
+      const kind = status?.storageKind || settings?.storageKind || 'qqmail';
+      const isBaidu = kind === 'baidupan';
+
       return h(
         'div',
         null,
-        h(
+        isBaidu
+          ? h(BaiduAuthCard, {
+              status,
+              call,
+              // 授权成功后要求父组件刷新 status（拿到新的 token 剩余有效期）
+              onDone: () => onTest?.('refresh'),
+            })
+          : h(
           'div',
           { style: S.card },
           h('h2', { style: S.h2 }, '邮箱连接'),
@@ -1361,6 +1567,11 @@ window.__ModuleLoader__.load({
 
       const onTest = useCallback(
         async (what, extra) => {
+          // 百度授权成功后，父组件调这个刷新整体状态（含 token 剩余有效期）
+          if (what === 'refresh') {
+            await refresh();
+            return { ok: true, text: '已刷新状态' };
+          }
           if (what === 'backups') {
             const r = await call(EP.configBackups);
             return r.ok ? { ok: true, value: r.value } : { ok: false, text: r.text };
@@ -1455,7 +1666,7 @@ window.__ModuleLoader__.load({
             })
           : null,
         tab === 'logs' ? h(LogsTab, { onLoad: onLoadLogs, status }) : null,
-        tab === 'settings' ? h(SettingsTab, { settings, onSave: onSaveCreds, onTest, status }) : null,
+        tab === 'settings' ? h(SettingsTab, { settings, onSave: onSaveCreds, onTest, status, call }) : null,
       );
     }
 

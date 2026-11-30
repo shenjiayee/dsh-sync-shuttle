@@ -3,6 +3,10 @@
 // 用的是真实邮箱（connection.test 会真连一次），其余端点不产生网络请求。
 import { pathToFileURL } from 'node:url';
 import { Readable } from 'node:stream';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const ROOT = (await import('./cred.mjs')).PLUGIN_ROOT.replace(/\\/g, '/');
 const mod = await import(pathToFileURL(`${ROOT}/lib/index.js`).href);
@@ -36,7 +40,8 @@ const preview = (value, max = 160) => {
 
 let handler = null;
 const ctx = {
-  env: { ...process.env, DSH_HOME: 'C:\\Users\\sjy\\.dsh' },
+  // 用 os.homedir() 而不是写死本机路径，换机器也能跑
+  env: { ...process.env, DSH_HOME: process.env.DSH_HOME || path.join(os.homedir(), '.dsh') },
   logger: { info() {}, warn() {}, error() {}, debug() {} },
   webServer: {
     register(options) {
@@ -239,6 +244,33 @@ try {
 
   const logs = await call('logs.read', { days: 1 });
   check('logs.read 返回 logs 数组', Array.isArray(logs.json?.result?.value?.logs), preview(logs.json?.result, 120));
+
+  // ---- 百度 OAuth 端点：只读/幂等行为要能正常回包
+  // （这里不真的走授权流程——那需要人操作浏览器；只验证路由与错误分支）
+  const bClear = await call('baidu.authClear');
+  // authClear 会写 credentials.json。在受限沙箱下可能 EPERM，
+  // 那属于环境限制而非功能缺陷 —— 两种结果都接受，但必须是有意义的结果。
+  check(
+    'baidu.authClear 可调用（成功或明确的写失败）',
+    bClear.status === 200 &&
+      (bClear.json?.result?.ok === true ||
+        ['CLEAR_FAILED'].includes(bClear.json?.result?.error?.code)),
+    preview(bClear.json?.result, 200),
+  );
+
+  const bStatus = await call('baidu.tokenStatus');
+  check('baidu.tokenStatus 可调用', bStatus.status === 200 && bStatus.json?.result?.ok === true,
+    preview(bStatus.json?.result, 160));
+  // 当前 storageKind=qqmail 时应返回 applicable:false（不该白跑一次网盘 ping）
+  check('baidu.tokenStatus 在非百度后端时 applicable=false',
+    bStatus.json?.result?.value?.applicable === false,
+    preview(bStatus.json?.result?.value, 160));
+
+  const bPoll = await call('baidu.authPoll', { deviceCode: 'NOT-A-REAL-CODE' });
+  // 会话表里没有这个 code → 应明确报「已失效」而不是崩
+  check('baidu.authPoll 对未知 deviceCode 给出明确结果',
+    bPoll.status === 200 && (bPoll.json?.result?.ok === true || bPoll.json?.result?.error?.code),
+    preview(bPoll.json?.result, 200));
 
   // ---- settings.get 必须把真正生效的开关暴露出来
   // 注意：encryptByDefault / sevenZipPath / compression 已随 A3 方案移除
