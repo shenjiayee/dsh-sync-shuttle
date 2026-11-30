@@ -64,6 +64,30 @@ const sha = (b) => crypto.createHash('sha256').update(b).digest('hex');
 console.log('=== 真实环境端到端：baidupan adapter ===');
 console.log(`应用 ${APP}，前缀 "${PREFIX}"（与生产隔离）\n`);
 
+// ── 0. 前置清理：清掉上一轮可能的残留（尤其锁文件，否则抢锁必失败）
+console.log('--- 0. 前置清理 ---');
+for (const coll of ['data', 'config']) {
+  try {
+    const leftovers = await storage.list({ collection: coll });
+    if (leftovers.length) {
+      console.log(`  ${coll} 有 ${leftovers.length} 项残留，清理中...`);
+      await storage.remove({ collection: coll, refs: leftovers.map((e) => e.ref) });
+    }
+  } catch (err) {
+    console.log(`  清理 ${coll} 失败（可能目录不存在）：${err?.code || err?.message}`);
+  }
+}
+// 锁：强制清理（force=true 且 nonce 为空 → 清目录下所有锁类文件）
+try {
+  const relRes = await storage.lockRelease({ nonce: null, force: true });
+  console.log(`  锁清理：${JSON.stringify(relRes)}`);
+} catch (err) {
+  console.log(`  锁清理失败（可能本就没有）：${err?.code || err?.message}`);
+}
+const leftoverLock = await storage.lockInspect().catch(() => null);
+check('前置清理后无残留锁', !leftoverLock?.holder, JSON.stringify(leftoverLock?.holder));
+console.log('');
+
 // ── 1. open / ping / capacity
 console.log('--- 1. 连接与身份 ---');
 await storage.open();
