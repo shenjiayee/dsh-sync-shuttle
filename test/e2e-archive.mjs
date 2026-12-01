@@ -181,7 +181,7 @@ check('拒绝 .. 路径', (() => {
 check('拒绝绝对路径前缀', arch.toZipPath('/a/b.txt') === 'a/b.txt');
 check('反斜杠归一为正斜杠', arch.toZipPath('a\\b\\c.txt') === 'a/b/c.txt');
 
-// ---- 10. 空目录打包必须报错（不能静默产出空归档）
+// ---- 10. 完全空的目录（连子目录都没有）打包必须报错（不能静默产出空归档）
 const emptyDir = path.join(root, 'empty');
 fs.mkdirSync(emptyDir, { recursive: true });
 let emptyThrew = false;
@@ -190,7 +190,123 @@ try {
 } catch {
   emptyThrew = true;
 }
-check('空目录打包被拒绝', emptyThrew);
+check('完全空目录打包被拒绝', emptyThrew);
+
+// ---- 11. 只有空子目录 → 必须能打包（目录本身是可归档内容）
+//      旧行为：报「源目录是空的」并拒绝，用户明明看到目录里有东西。
+const onlyDirs = path.join(root, 'only-dirs');
+fs.mkdirSync(path.join(onlyDirs, 'sub-a', 'sub-b'), { recursive: true });
+let onlyDirsPacked = null;
+let onlyDirsErr = null;
+try {
+  onlyDirsPacked = await arch.createArchive({
+    sourceDir: onlyDirs,
+    outDir: path.join(root, 'only-dirs-out'),
+    baseName: 'OD',
+    volumeBytes: 1024,
+  });
+} catch (err) {
+  onlyDirsErr = err.message;
+}
+check('只有空子目录时不报「源目录是空的」', onlyDirsPacked !== null, onlyDirsErr || '');
+check('只有空子目录时产出目录条目', (onlyDirsPacked?.directoryCount || 0) === 2,
+  String(onlyDirsPacked?.directoryCount));
+check('只有空子目录时归档非空', (onlyDirsPacked?.archiveBytes || 0) > 0,
+  String(onlyDirsPacked?.archiveBytes));
+
+// ---- 12. 空目录必须在镜像后存活（这是修复的核心）
+//      旧行为：空目录不进归档，解包后目标目录少一层，「完全一致」不成立。
+{
+  const src2 = path.join(root, 'mirror-src');
+  const tgt2 = path.join(root, 'mirror-tgt');
+  fs.mkdirSync(path.join(src2, 'empty-leaf'), { recursive: true });
+  fs.mkdirSync(path.join(src2, 'nested', 'empty-inner'), { recursive: true });
+  fs.writeFileSync(path.join(src2, 'file.txt'), 'x');
+
+  const p2 = await arch.createArchive({
+    sourceDir: src2,
+    outDir: path.join(root, 'mirror-out'),
+    baseName: 'MR',
+    volumeBytes: 1024 * 1024,
+  });
+  await arch.extractArchive(p2.archiveFile, tgt2);
+
+  check('解包后 empty-leaf 目录存在', fs.existsSync(path.join(tgt2, 'empty-leaf'))
+    && fs.statSync(path.join(tgt2, 'empty-leaf')).isDirectory());
+  check('解包后 nested/empty-inner 目录存在',
+    fs.existsSync(path.join(tgt2, 'nested', 'empty-inner'))
+    && fs.statSync(path.join(tgt2, 'nested', 'empty-inner')).isDirectory());
+  check('目录条目不污染 listArchive 的文件清单',
+    (await arch.listArchive(p2.archiveFile)).files.every((f) => !f.rel.endsWith('/')));
+}
+
+// ---- 13. 压缩策略必须按内容判断，不按扩展名
+//      用相同扩展名、不同可压缩性的数据，断言 method 不同。
+{
+  const src3 = path.join(root, 'compress-src');
+  fs.mkdirSync(src3, { recursive: true });
+  // 同一个 .bin 扩展名：随机（不可压 → store）、全零（可压 → deflate）、小文件
+  fs.writeFileSync(path.join(src3, 'noisy.bin'), crypto.randomBytes(256 * 1024));
+  fs.writeFileSync(path.join(src3, 'zeroes.bin'), Buffer.alloc(256 * 1024, 0));
+  fs.writeFileSync(path.join(src3, 'small.bin'), Buffer.alloc(1024, 0));
+
+  const p3 = await arch.createArchive({
+    sourceDir: src3,
+    outDir: path.join(root, 'compress-out'),
+    baseName: 'CP',
+    volumeBytes: 1024 * 1024,
+  });
+
+  // 从中央目录读压缩方法：0 = store，8 = deflate
+  const buf = fs.readFileSync(p3.archiveFile);
+  const eocd = buf.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
+  let off = buf.readUInt32LE(eocd + 16);
+  const count = buf.readUInt16LE(eocd + 10);
+  const methodOf = new Map();
+  for (let i = 0; i < count; i += 1) {
+    const method = buf.readUInt16LE(off + 10);
+    const nameLen = buf.readUInt16LE(off + 28);
+    const extraLen = buf.readUInt16LE(off + 30);
+    const commentLen = buf.readUInt16LE(off + 32);
+    const name = buf.subarray(off + 46, off + 46 + nameLen).toString();
+    methodOf.set(name, method);
+    off += 46 + nameLen + extraLen + commentLen;
+  }
+
+  check('随机内容按 store 存（method=0）', methodOf.get('noisy.bin') === 0,
+    `method=${methodOf.get('noisy.bin')}`);
+  check('全零内容按 deflate 存（method=8）', methodOf.get('zeroes.bin') === 8,
+    `method=${methodOf.get('zeroes.bin')}`);
+  check('小文件仍按 deflate 存（不做抽样）', methodOf.get('small.bin') === 8,
+    `method=${methodOf.get('small.bin')}`);
+  check('同一扩展名得出不同 method（证明没按扩展名判定）',
+    methodOf.get('noisy.bin') !== methodOf.get('zeroes.bin'));
+  check('混合压缩方法的归档仍能通过 CRC 自检',
+    (await arch.testArchive(p3.archiveFile)).ok === true);
+
+  // 混合 method 的归档必须能正确解出内容
+  const tgt3 = path.join(root, 'compress-tgt');
+  await arch.extractArchive(p3.archiveFile, tgt3);
+  check('混合 method 归档解包后随机内容一致',
+    Buffer.compare(fs.readFileSync(path.join(tgt3, 'noisy.bin')),
+      fs.readFileSync(path.join(src3, 'noisy.bin'))) === 0);
+}
+
+// ---- 14. 分卷切片不变量不因压缩策略改变
+{
+  const src4 = path.join(root, 'slice-src');
+  fs.mkdirSync(src4, { recursive: true });
+  for (let i = 0; i < 6; i += 1) {
+    fs.writeFileSync(path.join(src4, `blob${i}.bin`), crypto.randomBytes(512 * 1024));
+  }
+  const vb = 1024 * 1024;
+  const p4 = await arch.createArchive({
+    sourceDir: src4, outDir: path.join(root, 'slice-out'), baseName: 'SL', volumeBytes: vb,
+  });
+  check('多卷时非末卷均为满卷', p4.volumes.slice(0, -1).every((v) => v.bytes === vb),
+    p4.volumes.map((v) => v.bytes).join(','));
+  check('store 之后仍然多卷', p4.volumeFiles.length > 1, String(p4.volumeFiles.length));
+}
 
 fs.rmSync(root, { recursive: true, force: true });
 console.log(`\n== ${pass} 通过 / ${fail} 失败 ==`);
