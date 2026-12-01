@@ -1,16 +1,23 @@
 # 测试说明
 
-十套测试，共 **294 项检查**。分两类：离线（不需要邮箱）与联网（需要真实邮箱授权码）。
+离线 **610 项**检查（19 套），以及需要真实凭据的联网套件。分三类：
+
+- **离线**：不需要任何凭据，`node test/xxx.mjs` 直接跑
+- **联网·邮箱**：需要 QQ 邮箱授权码（`test/e2e-online.mjs`、`test/e2e-version.mjs`）
+- **联网·网盘**：需要真实百度 token（`test/baidupan-e2e.mjs`）
 
 ## ⚠️ 铁律：测试脚本永远不碰生产
 
-**联网测试全部跑在带 `Testing-` 前缀的独立文件夹里，生产的三个文件夹一个都不会被读写。**
+**联网测试全部跑在带前缀的独立目录里，生产的三个目标一个都不会被读写。**
 
-| | 生产文件夹 | 测试文件夹 |
+| | 生产 | 测试 |
 |---|---|---|
-| 数据 | `Sync-Shuttle` | `Testing-Sync-Shuttle` |
-| 配置备份 | `Sync-Shuttle-Config` | `Testing-Sync-Shuttle-Config` |
-| 锁 | `Sync-Shuttle-Lock` | `Testing-Sync-Shuttle-Lock` |
+| 邮箱·数据 | `Sync-Shuttle` | `Testing-Sync-Shuttle` |
+| 邮箱·配置备份 | `Sync-Shuttle-Config` | `Testing-Sync-Shuttle-Config` |
+| 邮箱·锁 | `Sync-Shuttle-Lock` | `Testing-Sync-Shuttle-Lock` |
+| 网盘·数据 | `/apps/{应用名}/data` | `/apps/{应用名}/Testing-data` |
+| 网盘·配置备份 | `/apps/{应用名}/config` | `/apps/{应用名}/Testing-config` |
+| 网盘·锁 | `/apps/{应用名}/lock` | `/apps/{应用名}/Testing-lock` |
 
 ### 三层防御（不是靠自觉，是硬校验）
 
@@ -51,8 +58,8 @@ folderPrefix='MyTest'    → MyTest-Sync-Shuttle / ...   （尾部连字符自�
 
 | 环境变量 | 作用 | 默认值 |
 | --- | --- | --- |
-| `SS_CRED` | 凭据文件路径 | `%USERPROFILE%\Desktop\sync-shuttle-cred.txt` |
-| `SS_PLUGIN_ROOT` | 插件源码根目录 | `%DSH_HOME%\profiles\<profile>\local-plugins\sync-shuttle` |
+| `SS_CRED` | 凭据文件路径（邮箱授权码） | `%USERPROFILE%\Desktop\sync-shuttle-cred.txt` |
+| `SS_PLUGIN_ROOT` | 插件源码根目录。**离线测试也必须显式设成工作区** | `%DSH_HOME%\profiles\<profile>\local-plugins\sync-shuttle` |
 | `SS_TEST_FOLDER_PREFIX` | 测试文件夹前缀 | `Testing-` |
 | `DSH_HOME` | DSH 主目录 | `%USERPROFILE%\.dsh` |
 | `DSH_PROFILE` | profile 名 | `desktop` |
@@ -111,22 +118,39 @@ folderPrefix='MyTest'    → MyTest-Sync-Shuttle / ...   （尾部连字符自�
 ```powershell
 cd D:\dsh-project\sync-shuttle
 
-# 离线：不需要邮箱
-node test\smoke-local.mjs                                                    # 62 项
-node --preserve-symlinks --preserve-symlinks-main test\folder-safety.mjs     # 36 项
-node --preserve-symlinks --preserve-symlinks-main test\capacity.mjs          # 18 项
-node --preserve-symlinks --preserve-symlinks-main test\adapters.mjs          # 42 项
-node --preserve-symlinks --preserve-symlinks-main test\config-backup.mjs     # 18 项
-node --preserve-symlinks --preserve-symlinks-main test\e2e-archive.mjs       # 28 项
-node --preserve-symlinks --preserve-symlinks-main test\load-smoke.mjs        # 14 项
-node --preserve-symlinks --preserve-symlinks-main test\rpc-smoke.mjs         # 41 项
+# 离线：不需要任何凭据（19 套，610 项）
+$env:SS_PLUGIN_ROOT='D:\dsh-project\sync-shuttle'
+node --preserve-symlinks --preserve-symlinks-main test\smoke-local.mjs            # 62
+node --preserve-symlinks --preserve-symlinks-main test\folder-safety.mjs          # 36
+node --preserve-symlinks --preserve-symlinks-main test\capacity.mjs               # 18
+node --preserve-symlinks --preserve-symlinks-main test\adapters.mjs               # 42
+node --preserve-symlinks --preserve-symlinks-main test\config-backup.mjs          # 18
+node --preserve-symlinks --preserve-symlinks-main test\e2e-archive.mjs            # 28
+node --preserve-symlinks --preserve-symlinks-main test\load-smoke.mjs             # 14
+node --preserve-symlinks --preserve-symlinks-main test\rpc-smoke.mjs              # 53
+node --preserve-symlinks --preserve-symlinks-main test\capacity-backend.mjs       # 21
+node --preserve-symlinks --preserve-symlinks-main test\stage-progress.mjs         # 29
+node --preserve-symlinks --preserve-symlinks-main test\joblog.mjs                 # 17
+node --preserve-symlinks --preserve-symlinks-main test\static-refs.mjs            # 11
+node --preserve-symlinks --preserve-symlinks-main test\storage-switch.mjs         # 33
+node --preserve-symlinks --preserve-symlinks-main test\baidu-appkey.mjs           # 27
+node --preserve-symlinks --preserve-symlinks-main test\baidupan-adapter.mjs       # 101
+node --preserve-symlinks --preserve-symlinks-main test\baidupan-auth.mjs          # 32
+node --preserve-symlinks --preserve-symlinks-main test\baidupan-token-expiry.mjs  # 23
+node --preserve-symlinks --preserve-symlinks-main test\bigfile.mjs                # 23
+node --preserve-symlinks --preserve-symlinks-main test\reconnect.mjs              # 22
 
-# 联网：需要授权码（自动跑在 Testing-* 测试文件夹）
-node --preserve-symlinks --preserve-symlinks-main test\e2e-online.mjs        # 21 项
-node --preserve-symlinks --preserve-symlinks-main test\e2e-version.mjs       # 14 项
+# 联网·邮箱：需要授权码（自动跑在 Testing-* 测试文件夹）
+node --preserve-symlinks --preserve-symlinks-main test\e2e-online.mjs            # 21
+node --preserve-symlinks --preserve-symlinks-main test\e2e-version.mjs           # 14
+
+# 联网·网盘：需要真实百度 token
+node --preserve-symlinks --preserve-symlinks-main test\baidupan-e2e.mjs          # 51
 ```
 
 > 归档为内置纯 JS ZIP 实现，**不需要安装 7-Zip**，所以离线测试也能直接跑。
+> **`SS_PLUGIN_ROOT` 必须显式设置**（见上一节）：默认值指向 profile 下的 Junction，
+> 那个 Junction 一旦不存在或不指向当前工作区，19 套里有 9 套会直接崩在加载阶段。
 
 ## 各套测什么
 
@@ -139,13 +163,25 @@ node --preserve-symlinks --preserve-symlinks-main test\e2e-version.mjs       # 1
 | `config-backup.mjs` | 18 | 配置备份走 adapter：backup 回读校验 sha256、同机只留最新一份、list/restoreMine 语义、非 JSON 备份被拒绝、无备份时返回 null |
 | `e2e-archive.mjs` | 28 | ZIP 打包 → 切片 → CRC32 自检 → 列表 → 拼回 → 解包 → 逐文件哈希；中文路径、空文件、深层目录；数据区损坏与截断检测；路径穿越拒绝；空目录拒绝 |
 | `load-smoke.mjs` | 14 | `apply()` 不抛错、注册 `/sync-shuttle` 前缀路由、重复 apply 单例兜底、`dispose()` 干净、目录结构 |
-| `rpc-smoke.mjs` | 41 | 请求/响应信封、`rpcId` 回显、405/415/400 拒绝、未知端点 404、`settings.get` 不含 token、真实 `connection.test`、配置恢复与下载确认的回归用例 |
+| `rpc-smoke.mjs` | 53 | 请求/响应信封、`rpcId` 回显、405/415/400 拒绝、未知端点 404、`settings.get` 不含 token、真实 `connection.test`、配置恢复与下载确认的回归用例 |
+| `capacity-backend.mjs` | 21 | 容量按后端区分（qqmail `exact:false` 手填 vs baidupan `/api/quota` `exact:true`）、`projects.list` 的容量字段、`configured` 按后端判断、取不到容量时回落基线而不是抛错 |
+| `stage-progress.mjs` | 29 | 四条进度条（打包 / 校验和 / 写入 / 回读校验）各自的 percent 不互相覆盖、阶段顺序、`stages` 对象形状 |
+| `joblog.mjs` | 17 | 进度类消息同阶段只保留最后一条并原地更新、重复文案合并计数、日志上限 200 行、里程碑消息不被吞 |
+| `static-refs.mjs` | 11 | 引用未声明的标识符（抓过「`session` 参数已删但调用方还在传」这类真实 bug） |
+| `storage-switch.mjs` | 33 | 运行期覆盖优先级（override > patch > default）、落盘与重启后仍记得、白名单键、清除单项、非法值拒绝 |
+| `baidu-appkey.mjs` | 27 | 保存/读取 AppKey+SecretKey、合并而非覆盖、写凭据时不丢掉已有 token、脱敏（只回末 4 位，Secret 不回） |
+| `baidupan-adapter.mjs` | 101 | **全程离线**（假 `fetch` 模拟百度 API）：契约形状、四步上传与单步上传的分流、`block_list` 构造、`filemetas` 每批 100、sidecar 内容、删除批次与 `removed` 计数、锁原语与 nonce 校验 |
+| `baidupan-auth.mjs` | 32 | 设备码申请、轮询三种状态（pending / success / expired）、`expires_in` 是剩余秒数、过期与错误分支 |
+| `baidupan-token-expiry.mjs` | 23 | `expiresAt` 基于**服务器 `Date` 头**计算而非本地时钟、24h 保护不挡临期刷新、刷新失败不重试 |
+| `bigfile.mjs` | 23 | 3.4 GB 文件不再触发 `File size is greater than 2 GiB`（按需读、不整包进内存） |
+| `reconnect.mjs` | 22 | `client.usable=false` 后自动重建会话、只对连接类错误重连一次、业务错误直接抛 |
 | `e2e-online.mjs` | 21 | 抢锁 → 另一机抢锁被挡 → 上传 → 回读校验（校验 C）→ 释放锁 → 新连接看清单 → 下载镜像 → 逐文件哈希 → 空文件保留 → 多余文件被删 |
 | `e2e-version.mjs` | 14 | 归档内容逐文件一致、keepPrev 1/2 版切换、历史版回滚、不支持加密时的明确拒绝（`ENCRYPTED_UNSUPPORTED`）、清理旧版本 |
+| `baidupan-e2e.mjs` | 51 | **真 token 跑完整 adapter 链路**：放在 `/apps/{应用名}/Testing-*` 下，与生产物理隔离 |
 
 ## 维护脚本
 
-两个清理脚本都**只操作测试文件夹**，并且在任何写操作之前用 `assertNotProduction()` 硬校验一次。
+下面三个脚本中，前两个**只操作测试文件夹**，并且在任何写操作之前用 `assertNotProduction()` 硬校验一次。
 
 | 脚本 | 用途 |
 | --- | --- |
@@ -157,8 +193,12 @@ node --preserve-symlinks --preserve-symlinks-main test\e2e-version.mjs       # 1
 
 ## 注意
 
-- 联网测试用 `SS-E2E-<随机>` 项目名，跑完自动清理。
-- **测试跑在 `Testing-*` 文件夹，与生产物理隔离**，测试崩溃的残留不会污染生产。
+- 联网测试用 `SS-E2E-<随机>` / `SS-BD-<随机>` 项目名，跑完自动清理。
+- **测试跑在带前缀的目录里，与生产物理隔离**，测试崩溃的残留不会污染生产。
 - 若某次中断留下残留：`node test/cleanup-remote.mjs`（默认就是测试文件夹）。
-- 联网测试会真连邮箱、真写分卷，请勿在正式同步进行中同时跑。
-- 想彻底删除测试痕迹，可在邮箱网页版手动删掉 `Testing-Sync-Shuttle*` 三个文件夹。
+- 联网测试会真连邮箱 / 真调网盘接口、真写分片，请勿在正式同步进行中同时跑。
+- 想彻底删除测试痕迹，可在网页版手动删掉 `Testing-*` 三个文件夹
+  （邮箱的 `Testing-Sync-Shuttle*`；网盘的 `/apps/{应用名}/Testing-data|config|lock`）。
+- `test/_*.mjs` 是开发期一次性探针（`_probe-paging*`、`_probe-del*`、`_kdbx-*` 等），
+  **不属于测试套件**，全部被 `.gitignore` 挡住。它们记录了若干实测结论的取证过程，
+  需要复现某个结论时可以直接跑。
