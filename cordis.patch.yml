@@ -26,12 +26,20 @@
         # 拼回去就是标准 .zip，任何解压工具都能打开。
         #
         # ⚠️ 分卷大小已归存储 adapter 所有，不再是配置项：
-        #    qqmail adapter 固定 40 MiB（依据：QQ 单封上限 ≈51 MiB，留 11 MiB 余量）
-        #    这样从设计上消灭「贴着上限用导致某次 TOOBIG」这类误配置
+        #    qqmail  固定 40 MiB（依据：QQ 单封上限 ≈51 MiB，留 11 MiB 余量）
+        #    baidupan 固定 1 GiB （4 MiB / 32 MiB block 的整数倍，无半空块）
+        #    这样从设计上消灭「贴着上限用导致某次超限」这类误配置
         #    旧配置里的 volumeBytes 会被忽略。
 
-        # 存储后端：目前只支持 qqmail
+        # 存储后端：qqmail（QQ 邮箱 IMAP） / baidupan（百度网盘官方 API）
+        # 也可以在设置页运行期切换（写入 $DSH_HOME/sync-shuttle/runtime-override.json，
+        # 优先级：运行期覆盖 > 本文件 > 代码默认值）。
         storageKind: qqmail
+
+        # 百度网盘应用名称（创建应用时填的名字，数据写在 /apps/{应用名}/）。
+        # 只有 storageKind=baidupan 时才需要；AppKey/SecretKey 不写在这里，
+        # 与邮箱授权码一样存本机 credentials.json（权限 600）。
+        baiduAppName: ''
 
         # 远端文件夹前缀：生产保持为空（用 Sync-Shuttle*）。
         # 测试脚本会自动设成 'Testing-'，把数据隔离到 Testing-Sync-Shuttle* 独立文件夹，
@@ -41,13 +49,16 @@
         # 新项目的默认「保留上一版」开关
         keepPrevDefault: false
 
-        # 连续上传多卷之间的间隔，避免触发服务商限流
+        # 连续上传多卷之间的间隔，避免触发服务商限流。
+        # 只对 qqmail 有意义；百度是硬配额（按请求数计费）而不是软限流，
+        # 加间隔纯属拖慢，baidupan adapter 会忽略它。
         volumeGapMs: 600
 
         # 邮箱容量基线（字节）。QQ 不提供 QUOTA 接口，只能手填。
         # 免费 QQ 邮箱上限 16 GB，但这里默认 12 GB —— 刻意留出 ~4 GB 给
         # 收件箱、已发送与服务器对齐损耗，避免把邮箱占满导致连正常收信都被拒。
         # 达到此阈值时上传会被拒绝。
+        # 百度后端改用 /api/quota 真实值，此值被忽略。
         capacityBytes: 12884901888
 
         # 远端锁：租期 5 分钟、心跳 60 秒
