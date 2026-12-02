@@ -186,6 +186,45 @@ check('download 重算 sha256 与备份一致', got.sha256 === r2.sha256);
   check('无备份时 restoreMine 返回 null', r === null, String(r));
 }
 
+// ── 7. 回读必须比对**内容**，不能只比 meta 里自己写进去的哈希
+// 这条防的是「元数据自证」：旧实现比较 newest.meta.version.archiveSha256
+// 与本次算出的 sha——而那个 meta 就是本次 put 时自己塞进去的，几乎恒真。
+// 真实故障是「写得进、读回来是坏的」，只有把 body 读回来重算才拦得住。
+{
+  const corrupt = createMemoryAdapter();
+  const cfg4 = createConfigBackup({ storage: corrupt, identity, logger });
+
+  // 在 put 之后、get 之前把内容改坏，模拟「写入成功但落盘内容损坏」
+  const origPut = corrupt.put.bind(corrupt);
+  corrupt.put = async (args) => {
+    const r = await origPut(args);
+    // meta 保持正确（模拟服务端元数据没问题），只把 body 弄坏一个字节
+    const rec = corrupt._store[corrupt._store.length - 1];
+    const mutated = Buffer.from(rec.body);
+    mutated[0] = mutated[0] ^ 0xff;
+    rec.body = mutated;
+    return r;
+  };
+
+  const rb = await cfg4.backup({ version: 1, projects: [{ name: 'P', localDir: 'D:\\x' }] });
+  check('内容损坏时备份必须报失败（不能只比 meta 就放行）', rb.ok === false, JSON.stringify(rb));
+  check('失败原因提到回读校验/哈希', /回读|SHA-256|哈希/.test(rb.message || ''), rb.message);
+}
+
+// ── 8. 读回内容不是合法 JSON 时也要拒绝
+{
+  const badJson = createMemoryAdapter();
+  const cfg5 = createConfigBackup({ storage: badJson, identity, logger });
+  const origPut = badJson.put.bind(badJson);
+  badJson.put = async (args) => {
+    const r = await origPut(args);
+    badJson._store[badJson._store.length - 1].body = Buffer.from('{"version":1}'); // 缺 projects
+    return r;
+  };
+  const rb = await cfg5.backup({ version: 1, projects: [{ name: 'P', localDir: 'D:\\x' }] });
+  check('读回内容缺 projects 时备份报失败', rb.ok === false, JSON.stringify(rb));
+}
+
 fs.rmSync(root, { recursive: true, force: true });
 console.log(`\n== ${pass} 通过 / ${fail} 失败 ==`);
 process.exit(fail === 0 ? 0 : 1);

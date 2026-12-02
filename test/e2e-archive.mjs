@@ -146,6 +146,42 @@ check(
 );
 check('深层嵌套路径正确还原', fs.existsSync(path.join(targetDir, '照片', '2026', '子目录', '深层.txt')));
 
+// ---- 6b. mtime 必须还原（打包时写了 lastModDate，解包不能丢）
+// 内容对了但时间戳不对，会让所有基于 mtime 的下游判断失效（增量同步、构建缓存）。
+// 用一个明确的过去时刻，避免与「刚好解包时刻」混淆。
+{
+  const knownMtime = new Date('2024-03-05T06:07:08Z');
+  const probeSrc = path.join(sourceDir, 'mtime-probe.txt');
+  fs.writeFileSync(probeSrc, 'mtime probe\n');
+  fs.utimesSync(probeSrc, knownMtime, knownMtime);
+
+  const mRoot = path.join(root, 'mtime');
+  const mOut = path.join(mRoot, 'out');
+  fs.mkdirSync(mOut, { recursive: true });
+  const mp = await arch.createArchive({
+    sourceDir,
+    outDir: mOut,
+    baseName: 'MT',
+    volumeBytes: 1024 * 1024,
+  });
+  await arch.testArchive(mp.archiveFile);
+
+  // ⚠️ 多卷必须先合并：ZIP 中央目录在文件末尾，直接解包首卷必报
+  //    End of central directory not found（archive.js 的契约，README 也列了这条铁律）
+  const mMerged = path.join(mOut, 'MT-merged.zip');
+  await arch.mergeVolumes(mp.volumeFiles, mMerged);
+
+  const mTarget = path.join(mRoot, 'target');
+  await arch.extractArchive(mMerged, mTarget);
+
+  const got = fs.statSync(path.join(mTarget, 'mtime-probe.txt')).mtime;
+  // ZIP 的 DOS 时间精度是 2 秒，允许 < 2s 误差
+  const deltaMs = Math.abs(got.getTime() - knownMtime.getTime());
+  check('解包后 mtime 被还原（误差 < 2 秒）', deltaMs < 2000, `差 ${deltaMs} ms`);
+  check('mtime 不是解包时刻（说明真的还原了而非新建）', Math.abs(got.getTime() - Date.now()) > 60_000,
+    `got=${got.toISOString()}`);
+}
+
 // ---- 7. 损坏检测：改坏一个字节，自检必须失败
 const corruptDir = path.join(root, 'corrupt');
 fs.mkdirSync(corruptDir, { recursive: true });

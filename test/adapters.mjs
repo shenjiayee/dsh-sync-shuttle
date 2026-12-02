@@ -301,6 +301,67 @@ function makeFakeAdapter(overrides = {}) {
   check('拿不到时间绝不清理别人的锁', state.released.length === 0, JSON.stringify(state.released));
 }
 
+// 5.4b 本机时钟比服务器快 → 绝不能因此把活锁误判成陈锁
+// 这是「时钟混用」的经典事故：旧实现拿服务器记录的持锁时刻去减本地 Date.now()，
+// 本机快 6 分钟就等把别人刚拿到、还在正常续期的锁判成超期并强删（= 抢锁）。
+// 修法：同一次 inspect 里同时拿 serverTimeMs 与 serverNowMs，两端同源相减。
+{
+  const { fake, state } = makeFakeAdapter({});
+  state.tryCreateResult = { acquired: false };
+  // 服务器视角：持锁时刻比「服务器现在」只早 60 秒 → 远未超期（ttl 300s）
+  const srvNow = NOW;
+  state.inspectResult = {
+    holder: { owner: 'MC-OTHER', nonce: 'n-live', op: 'upload', ttlMs: 300_000 },
+    serverTimeMs: srvNow - 60_000,
+    serverNowMs: srvNow,
+  };
+  // 但本机时钟快了 10 分钟
+  const realNow = Date.now;
+  Date.now = () => realNow() + 10 * 60_000;
+  const lease = new LeaseGuard(fake, {
+    machineId: 'MC-ME',
+    heartbeatMs: 60_000,
+    ttlMs: 300_000,
+    graceMs: 60_000,
+  });
+  let err = null;
+  try {
+    await lease.acquire('upload mine');
+  } catch (e) {
+    err = e;
+  } finally {
+    Date.now = realNow;
+  }
+  check('本机时钟快 10 分钟也不会把活锁误判成陈锁', err?.code === 'LOCK_BUSY', err?.code);
+  check('本机时钟快时绝不删别人的活锁', state.released.length === 0, JSON.stringify(state.released));
+}
+
+// 5.4c 有 serverNowMs 时，真超期必须判得出来（同源比较的正向用例）
+{
+  const { fake, state } = makeFakeAdapter({});
+  state.tryCreateResult = { acquired: false };
+  const srvNow = NOW;
+  state.inspectResult = {
+    holder: { owner: 'MC-OTHER', nonce: 'n-dead', op: 'upload', ttlMs: 300_000 },
+    // 服务器视角已持锁 10 分钟 > ttl 5 分钟 + 宽限 1 分钟
+    serverTimeMs: srvNow - 10 * 60_000,
+    serverNowMs: srvNow,
+  };
+  const lease = new LeaseGuard(fake, {
+    machineId: 'MC-ME',
+    heartbeatMs: 60_000,
+    ttlMs: 300_000,
+    graceMs: 60_000,
+  });
+  let err = null;
+  try {
+    await lease.acquire('upload mine');
+  } catch (e) {
+    err = e;
+  }
+  check('服务器同源判定为超期时正常清陈锁', err?.code === 'LOCK_STALE_CLEARED', err?.code);
+}
+
 // 5.5 自己的残留锁 → 直接清
 {
   const { fake, state } = makeFakeAdapter({});
