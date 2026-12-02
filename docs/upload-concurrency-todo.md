@@ -12,11 +12,11 @@
 
 | 层次 | 代码位置 | 说明 |
 |---|---|---|
-| 卷与卷之间 | `lib/upload.js:280` | `for (const vol of volumes) { await putVolumeViaStorage(...) }`，逐个 await |
-| 块与块之间 | `lib/storage/baidupan.js:315` | `for (const seq of need) { await client.request(...superfile2...) }`，逐个 await |
-| 卷间额外等待 | `lib/upload.js:444` | `if (gapMs > 0 && vol.index < total) await sleep(gapMs)`，默认 600 ms |
+| 卷与卷之间 | `lib/upload.js:299` | `for (const vol of volumes) { await putVolumeViaStorage(...) }`，逐个 await |
+| 块与块之间 | `lib/storage/baidupan.js:318` | `for (const seq of need) { await client.request(...superfile2...) }`，逐个 await |
+| 卷间额外等待 | `lib/upload.js:466` | `if (gapMs > 0 && vol.index < total) await sleep(gapMs)`，**百度后端已为 0，见 §6** |
 
-唯一的并行在 `lib/storage/baidupan.js:492-506` 的 `downloadSidecars()`（`Promise.all`，且**无并发上限**），但它属于 `list()` 路径，与上传无关。
+唯一的并行在 `lib/storage/baidupan.js:487-514` 的 `downloadSidecars()`（`Promise.all`，且**无并发上限**），但它属于 `list()` 路径，与上传无关。
 
 ## 2. 为什么理论上可以并行
 
@@ -62,6 +62,12 @@
 
 ## 6. 真正该做的：去掉 `volumeGapMs`
 
+> **状态：已完成。** 按本节建议实现——`lib/storage/adapter.js` 契约新增可选 `volumeGapMs`，
+> `lib/storage/baidupan.js` 声明 `volumeGapMs: 0`，`lib/upload.js:83` 改为
+> `const gapMs = Number(storage?.volumeGapMs ?? snap.volumeGapMs);`。
+> 未声明该属性的后端（qqmail）行为完全不变；`test/volume-gap.mjs` 新增 9 项回归覆盖
+> 「未声明回落配置 / 声明 0 时零等待 / 声明自定义值时以 adapter 为准」三条语义。
+
 `gapMs` 是给邮件后端设计的（连续发信要拉开间隔，避免被判垃圾邮件）。百度网盘没有这个约束，这段等待是**纯损失**：
 
 | 卷数 | 白等时间（600 ms/卷） |
@@ -71,15 +77,18 @@
 | 26 | 15.0 s |
 | 100 | 59.4 s |
 
-`docs/design-spec-v0.2.md:482` 与 `:769` 早已写明「百度忽略」，只是代码没实现。
+`docs/design-spec-v0.2.md:482` 与 `:769` 早已写明「百度忽略」（**现已落地实现，见本节状态说明**）。
 
 ### 建议改法（最小侵入）
+
+> 以下三条为实现时的原方案，现已全部落地，保留作为决策记录。
 
 1. `lib/storage/adapter.js` 契约增加**可选**属性 `volumeGapMs`：
    - 不填 = 沿用配置里的 `volumeGapMs`（qqmail 行为不变）
    - 填数字 = 该后端专用值
 2. `lib/storage/baidupan.js` 在 adapter 定义里返回 `volumeGapMs: 0`
-3. `lib/upload.js:78` 现在是 `const gapMs = Number(snap.volumeGapMs);`，改为优先取 `storage?.volumeGapMs`，取不到再回落到 `snap.volumeGapMs`
+3. `lib/upload.js:83` 现在是 `const gapMs = Number(storage?.volumeGapMs ?? snap.volumeGapMs);`
+   （原为 `const gapMs = Number(snap.volumeGapMs);`）
 
 这条改动小、无风险、立即省下上表的时间，与并发无关，可以独立提交。
 
@@ -113,7 +122,7 @@ node test/bench-concurrency.mjs --size 128 --only 2,4,8     # 并发组
 1. **并发池而非 Promise.all**：`downloadSidecars()` 现在无上限，卷数一多会瞬间打满连接。块级并发同理，必须设上限（建议 4）。
 2. **只补缺块**：`precreate` 已返回 `block_list`，失败重试应按 `partseq` 只补失败块，而不是整卷重传（见 requirements TC-1a）。
 3. **并发数要可配**，且默认保守值。用户带宽差异极大，写死 8 对低带宽机器只是徒增内存。
-4. **内存预算**：并发 N × block 大小（SVIP 32 MiB）= 额外峰值。当前 `lib/upload.js:388` 已经把整卷读进内存，叠加上去容易 OOM。
+4. **内存预算**：并发 N × block 大小（SVIP 32 MiB）= 额外峰值。当前 `lib/upload.js:436` 已经把整卷读进内存，叠加上去容易 OOM。
 
 ---
 
@@ -126,8 +135,8 @@ node test/bench-concurrency.mjs --size 128 --only 2,4,8     # 并发组
 任务：复测百度网盘上传的并发收益，判断值不值得把上传改成并发。只测，不改生产代码。
 
 背景：本项目是 DSH 插件，把目录打包成 zip 分卷上传到百度网盘，用来在两台不同时开机的电脑间同步。
-上传链路目前是两层全串行：卷与卷之间 await（lib/upload.js:280），块与块之间 await
-（lib/storage/baidupan.js:315）。已知块之间没有顺序依赖（precreate 返回 partseq，服务端按序号拼），
+上传链路目前是两层全串行：卷与卷之间 await（lib/upload.js:299），块与块之间 await
+（lib/storage/baidupan.js:318）。已知块之间没有顺序依赖（precreate 返回 partseq，服务端按序号拼），
 所以理论上可以并发。之前的实测（本机上行约 4–5 MiB/s）显示并发收益只有 ×1.2，判定瓶颈在本地带宽。
 现在换了机器，需要确认结论是否随带宽改变。
 
@@ -153,7 +162,7 @@ node test/bench-concurrency.mjs --size 128 --only 2,4,8     # 并发组
    - 并发 4 相对串行 ≥ ×1.6  → 瓶颈已从带宽转到 RTT/请求开销，值得做并发；
    - 仍停在 ×1.2 附近       → 依旧带宽受限，维持串行。
 
-5. 顺手验证 gapMs。gapMs 是每卷之间 sleep 600ms（lib/upload.js:444），本来是给邮件后端
+5. 顺手验证 gapMs。gapMs 是每卷之间 sleep 600ms（lib/upload.js:466，**百度后端现已为 0**），本来是给邮件后端
    防垃圾邮件判定的，百度没有这个约束，属于纯损失。用 100 MiB 随机数据打包成多卷时观察
    总耗时里有多少是在 sleep —— 或者直接数卷数：卷数 × 600ms 就是白等时间。
 
@@ -169,4 +178,4 @@ servers、ensureDir 要从第 2 段开始因为 /apps 是系统目录），照�
 
 - `docs/baidu-pan-adapter-requirements.md` —— adapter 落地需求、TC-1（1 GiB 分卷决策）、TC-1a（重试粒度）、TC-2（内存放大）
 - `docs/baidu-pan-live-test-results.md` —— 真实接口实测数据，含 list/filemetas/delete 的边界
-- `docs/design-spec-v0.2.md:482`、`:769` —— 「百度忽略 gapMs」的原始设计结论
+- `docs/design-spec-v0.2.md:482`、`:769` —— 「百度忽略 gapMs」的原始设计结论（**现已落地实现**，见 §6）

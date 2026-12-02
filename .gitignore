@@ -1,6 +1,16 @@
 # 依赖
 node_modules/
 
+# 本地跑测试时临时指定的 npm 缓存目录
+# （全局 npm 缓存可能落在禁用路径上，需要 --cache 指到工作区内）
+.npm-cache/
+
+# 锁文件：本仓库不提交锁文件
+# 安装走 DSH 的 plugin_manager（pnpm 路线），锁文件由 profile 自己管；
+# 仓库里的 package-lock.json 只是本地 `npm install` 的副产物，
+# 提交它反而会与实际安装路径不一致。需要复现依赖请以 package.json 为准。
+package-lock.json
+
 # ── 凭据与运行时产物（绝不能进仓库）──────────────────────────
 # 插件运行时把状态放在 $DSH_HOME/sync-shuttle/，正常不会落在仓库里；
 # 但本地跑测试时可能在工作区产生同名文件，这里一律挡掉。

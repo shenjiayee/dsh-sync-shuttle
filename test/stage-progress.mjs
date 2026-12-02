@@ -10,6 +10,7 @@
 //   3. 阶段元数据（图标/颜色/中文名）齐全且颜色各不相同
 //   4. 上传/下载各自的阶段顺序正确
 import fs from 'node:fs';
+import path from 'node:path';
 
 let pass = 0;
 let fail = 0;
@@ -23,8 +24,10 @@ const check = (name, cond, extra) => {
   }
 };
 
-const RPC = fs.readFileSync('D:/dsh-project/sync-shuttle/lib/web-rpc.js', 'utf8');
-const CLIENT = fs.readFileSync('D:/dsh-project/sync-shuttle/client/client.js', 'utf8');
+// 从工作区根反推，不写死本机绝对路径（以前写死 D:/dsh-project/…，换机器即崩）
+const { WORKSPACE_ROOT } = await import('./cred.mjs');
+const RPC = fs.readFileSync(path.join(WORKSPACE_ROOT, 'lib', 'web-rpc.js'), 'utf8');
+const CLIENT = fs.readFileSync(path.join(WORKSPACE_ROOT, 'client', 'client.js'), 'utf8');
 
 // ── 1. 复刻后端的 stages 累计逻辑（与 web-rpc.js 保持一致）
 function makeJob() {

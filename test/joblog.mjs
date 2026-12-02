@@ -8,10 +8,12 @@
 // 本测试**直接读 web-rpc.js 源码**验证那套逻辑存在，并用等价实现跑一遍
 // 完整的上传进度序列，确认最终日志条数合理、内容不丢里程碑。
 import fs from 'node:fs';
+import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-const { imp } = await import('./cred.mjs');
-const LIB = 'D:/dsh-project/sync-shuttle/lib';
+const { imp, WORKSPACE_ROOT } = await import('./cred.mjs');
+// 从工作区根反推，不写死本机绝对路径（以前写死 D:/dsh-project/…，换机器即崩）
+const LIB = path.join(WORKSPACE_ROOT, 'lib').replace(/\\/g, '/');
 
 // ── 复刻 web-rpc.js 的 pushLog 逻辑（保持同步，测试它本身）
 function makeJob() {
@@ -143,7 +145,7 @@ check('里程碑日志都保留了', milestones.length === 2, JSON.stringify(mil
 
 // ── 5. 客户端能识别阶段并渲染图标
 {
-  const client = fs.readFileSync('D:/dsh-project/sync-shuttle/client/client.js', 'utf8');
+  const client = fs.readFileSync(path.join(WORKSPACE_ROOT, 'client', 'client.js'), 'utf8');
   check('客户端定义了 STAGE_META', /const\s+STAGE_META\s*=/.test(client));
   check('包含 packing 阶段图标', /packing:\s*\{\s*icon:/.test(client));
   check('包含 uploading 阶段图标', /uploading:\s*\{\s*icon:/.test(client));

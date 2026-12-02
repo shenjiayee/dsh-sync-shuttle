@@ -108,6 +108,11 @@ check('STORAGE_KINDS 登记了 baidupan', Object.prototype.hasOwnProperty.call(S
   check('volumeBytes 是 block 的整数倍（4 MiB）', a.volumeBytes % (4 * MB) === 0);
   check('volumeBytes 是 block 的整数倍（32 MiB）', a.volumeBytes % (32 * MB) === 0);
   check('有 displayName', typeof a.displayName === 'string' && a.displayName.length > 0);
+  // 卷间间隔归 adapter：百度是硬配额不是软限流，600 ms/卷是纯损失
+  // （26 卷白等 15 s、100 卷白等 59 s，见 docs/upload-concurrency-todo.md §6）
+  check('baidupan 声明 volumeGapMs = 0（不空等）', a.volumeGapMs === 0, String(a.volumeGapMs));
+  check('volumeGapMs 是自有属性而非继承的默认值',
+    Object.prototype.hasOwnProperty.call(a, 'volumeGapMs'));
 }
 
 {
@@ -889,6 +894,114 @@ function makeSidecarBaidu(listEntries, sidecarByFsid, volumeByFsid = new Map()) 
   }
   check('单批持续 500 不抛错', threw === null, threw?.message);
   check('删除失败时 removed=0（不虚报）', r?.removed === 0, JSON.stringify(r));
+}
+
+// ── HTTP 超时：超时必须真的中断请求，且不重试
+//
+// 背景：http.js 之前**完全没有超时**。挂死的请求会一直挂着：
+// 上层拿不到结果也不会报错，界面就是永远转圈，用户既不能重试也看不到原因。
+// 修好后要盯住两件事：
+//   ① signal 真的传给了 fetch（否则 abort 无从谈起）
+//   ② 超时**不重试** —— 重试只会把 4 分钟的等待变成 4 次 60 秒
+console.log('\n=== HTTP 超时 ===');
+{
+  const { TIMEOUTS, isTimeoutError } = await imp('http.js');
+  check('提供了 TIMEOUTS 分档', typeof TIMEOUTS === 'object' && TIMEOUTS.api > 0);
+  check('传输档明显长于 API 档', TIMEOUTS.transfer > TIMEOUTS.api * 5,
+    `${TIMEOUTS.api} vs ${TIMEOUTS.transfer}`);
+  check('识别 AbortError 为超时', isTimeoutError(Object.assign(new Error('x'), { name: 'AbortError' })));
+  check('普通错误不算超时', !isTimeoutError(new Error('ECONNRESET')));
+
+  // ① signal 必须传给 fetch
+  {
+    let sawSignal = null;
+    const fetchImpl = async (url, init) => {
+      sawSignal = init?.signal;
+      return { ok: true, status: 200, text: async () => JSON.stringify({ errno: 0 }), headers: { get: () => null } };
+    };
+    const client = createBaiduClient({
+      credentials: { ...baseCreds },
+      fetchImpl,
+      timeoutApiMs: 5000,
+    });
+    await client.request('https://pan.baidu.com/rest/2.0/xpan/file', { method: 'GET' });
+    check('request 把 AbortSignal 传给了 fetch', sawSignal instanceof AbortSignal,
+      String(sawSignal));
+  }
+
+  // ② 超时要抛 BAIDU_TIMEOUT，且**只发一次请求**（不重试）
+  {
+    let calls = 0;
+    const fetchImpl = async (url, init) => {
+      calls += 1;
+      // 模拟「一直不响应，直到被 abort」
+      return new Promise((resolve, reject) => {
+        const t = setTimeout(() => resolve({ ok: true, status: 200, text: async () => '{}' }), 10_000);
+        init?.signal?.addEventListener('abort', () => {
+          clearTimeout(t);
+          const e = new Error('The operation was aborted');
+          e.name = 'AbortError';
+          reject(e);
+        });
+      });
+    };
+    const client = createBaiduClient({
+      credentials: { ...baseCreds },
+      fetchImpl,
+      timeoutApiMs: 120,
+    });
+    let err = null;
+    try {
+      await client.request('https://pan.baidu.com/rest/2.0/xpan/file', { method: 'GET' });
+    } catch (e) {
+      err = e;
+    }
+    check('超时抛 BAIDU_TIMEOUT', err?.code === 'BAIDU_TIMEOUT', err?.code + ' ' + err?.message);
+    check('超时只发出 1 次请求（不重试）', calls === 1, String(calls));
+  }
+
+  // ③ 普通网络错误仍然重试（不能把瞬断当成超时直接放弃）
+  {
+    let calls = 0;
+    const fetchImpl = async () => {
+      calls += 1;
+      const e = new Error('read ECONNRESET');
+      e.code = 'ECONNRESET';
+      throw e;
+    };
+    const client = createBaiduClient({
+      credentials: { ...baseCreds },
+      fetchImpl,
+      timeoutApiMs: 5000,
+    });
+    let err = null;
+    try {
+      await client.request('https://pan.baidu.com/rest/2.0/xpan/file', { method: 'GET' });
+    } catch (e) {
+      err = e;
+    }
+    check('网络错误抛 BAIDU_NETWORK', err?.code === 'BAIDU_NETWORK', err?.code);
+    check('网络错误仍按 4 次上限重试', calls === 5, String(calls));
+  }
+
+  // ④ 传输档请求用的是传输超时，不是 API 档
+  {
+    const seen = [];
+    const fetchImpl = async (url, init) => {
+      seen.push({ url: String(url), hasSignal: Boolean(init?.signal) });
+      return { ok: true, status: 200, text: async () => JSON.stringify({ errno: 0 }), headers: { get: () => null } };
+    };
+    const client = createBaiduClient({
+      credentials: { ...baseCreds },
+      fetchImpl,
+      timeoutApiMs: 5000,
+      timeoutTransferMs: 600_000,
+    });
+    await client.request('https://pan.baidu.com/rest/2.0/xpan/file', {
+      method: 'GET', timeoutKind: 'transfer',
+    });
+    check('timeoutKind=transfer 也带 signal', seen[0]?.hasSignal === true);
+  }
 }
 
 console.log(`\n== ${pass} 通过 / ${fail} 失败 ==`);

@@ -11,7 +11,7 @@ import { pathToFileURL } from 'node:url';
 import fs from 'node:fs';
 import path from 'node:path';
 
-const { imp } = await import('./cred.mjs');
+const { imp, WORKSPACE_ROOT } = await import('./cred.mjs');
 
 let pass = 0;
 let fail = 0;
@@ -38,10 +38,9 @@ check('不是 16 GiB（刻意留余量）', DEFAULTS.capacityBytes !== 16 * GiB)
 
 // ── 2. cordis.patch.yml 里的值必须与代码默认一致
 {
-  const yml = fs.readFileSync(
-    pathToFileURL('D:/dsh-project/sync-shuttle/cordis.patch.yml').href.replace('file:///', ''),
-    'utf8',
-  );
+  // 从工作区根目录读，不写死本机绝对路径（以前写死 D:/dsh-project/…，换机器即崩）
+  const ymlPath = path.join(WORKSPACE_ROOT, 'cordis.patch.yml');
+  const yml = fs.readFileSync(ymlPath, 'utf8');
   const m = /capacityBytes:\s*(\d+)/.exec(yml);
   check('cordis.patch.yml 声明了 capacityBytes', Boolean(m), yml.match(/capacityBytes.*/)?.[0]);
   check(

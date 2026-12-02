@@ -7,6 +7,7 @@
 // 本套测试把「所有可能导致撞生产的输入」逐个打一遍，确保每一种都被拒绝，
 // 而合法的输入仍然正常工作。
 import { pathToFileURL } from 'node:url';
+import { WORKSPACE_ROOT } from './cred.mjs';
 
 let pass = 0;
 let fail = 0;
@@ -20,7 +21,9 @@ const check = (name, cond, extra) => {
   }
 };
 
-const BASE = pathToFileURL('D:/dsh-project/sync-shuttle/test/cred.mjs').href;
+// 从本文件位置反推工作区，而不是写死某个人的本机路径。
+// （以前这里写死 D:/dsh-project/sync-shuttle，换一台机器整套测试就崩在加载阶段。）
+const BASE = pathToFileURL(`${WORKSPACE_ROOT.replace(/\\/g, '/')}/test/cred.mjs`).href;
 
 /**
  * 在指定前缀下重新求值 cred.mjs（query 参数绕过 ESM 缓存），

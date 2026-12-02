@@ -27,7 +27,11 @@ const check = (name, cond, extra) => {
   }
 };
 
-const LIB = 'D:/dsh-project/sync-shuttle/lib';
+// 从工作区根反推，不写死本机绝对路径（以前写死 D:/dsh-project/…，换机器即崩）。
+// ⚠️ 这里必须用 WORKSPACE_ROOT 而不是 cred.mjs 的 LIB：LIB 指向 PLUGIN_ROOT
+//    （可能是 profile 下指向旧副本的 Junction），而本测试要检查**本仓库**的源码。
+const { WORKSPACE_ROOT } = await import('./cred.mjs');
+const LIB = path.join(WORKSPACE_ROOT, 'lib');
 
 // 重构过程中删除 / 改名过的高风险标识符。
 // 如果这些名字出现在「简写传参」位置（`session,` 这种），但文件内没有声明，就是悬空引用。

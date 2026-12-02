@@ -46,8 +46,13 @@ const check = (name, cond, extra) => {
 const { readCred } = await import('./cred.mjs');
 const { account, token } = readCred();
 
-// 写到插件自己的凭据位置
-const dataDir = 'C:\\Users\\sjy\\.dsh\\sync-shuttle';
+// 写到插件自己的凭据位置。
+//
+// ⚠️ 必须用**临时** dataDir，不能写进真实 $DSH_HOME/sync-shuttle：
+// 那样会覆盖用户生产环境的 credentials.json（旧版本写死了
+// C:\Users\sjy\.dsh\sync-shuttle，在别人机器上既不存在、又会污染真实配置）。
+// 临时目录里放一份凭据就够了，本套测试只把它当作「凭据已配置」的载体。
+const dataDir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ss-e2e-ds-')), 'sync-shuttle');
 fs.mkdirSync(dataDir, { recursive: true });
 fs.writeFileSync(path.join(dataDir, 'credentials.json'), JSON.stringify({ account, token }, null, 2), {
   mode: 0o600,
@@ -56,7 +61,7 @@ fs.writeFileSync(path.join(dataDir, 'credentials.json'), JSON.stringify({ accoun
 const logger = createLogger({ logsDir: path.join(dataDir, 'logs'), level: 'warn' });
 const settings = createSettings(
   { dataDir },
-  { env: { ...process.env, DSH_HOME: 'C:\\Users\\sjy\\.dsh' }, logger },
+  { env: { ...process.env, DSH_HOME: path.dirname(dataDir) }, logger },
 );
 const snap = settings.snapshot();
 console.log(`账号 ${snap.accountMasked}  数据目录 ${dataDir}`);

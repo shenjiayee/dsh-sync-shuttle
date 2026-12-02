@@ -15,7 +15,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { Readable } from 'node:stream';
 
-const { imp } = await import('./cred.mjs');
+const { imp, WORKSPACE_ROOT } = await import('./cred.mjs');
 const arch = await imp('archive.js');
 
 let pass = 0;
@@ -237,7 +237,8 @@ const GiB = 1024 ** 3;
 
 // ── 4. 确认代码里不再有整文件读取
 {
-  const src = fs.readFileSync('D:/dsh-project/sync-shuttle/lib/archive.js', 'utf8');
+  // 从工作区根反推，不写死本机绝对路径（以前写死 D:/dsh-project/…，换机器即崩）
+  const src = fs.readFileSync(path.join(WORKSPACE_ROOT, 'lib', 'archive.js'), 'utf8');
   check(
     'createArchive 不再用 readFileSync 读源文件',
     !/new Uint8ArrayReader\(fs\.readFileSync\(f\.abs\)\)/.test(src),
