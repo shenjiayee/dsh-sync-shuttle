@@ -205,6 +205,82 @@ const found = arch.findVolumes(outDir, 'SS-TEST01');
 check('findVolumes 找到全部分卷', found.length === packed.volumeFiles.length, `${found.length} vs ${packed.volumeFiles.length}`);
 check('findVolumes 结果按卷号升序', /\.001$/.test(found[0]), path.basename(found[0] || ''));
 
+// ---- 8b. 打包失败时必须收尾：不泄漏 fd、不留半截分卷
+// 旧实现 catch 里只 throw，VolumeSlicingWriter 正在写的那个 fd 会泄漏到进程退出；
+// Windows 上还会锁住文件，导致同 baseName 的残留清不掉。
+//
+// 判定手法：打包产出后，逐个分卷尝试「改名再改回」。
+// 句柄没关时 Windows 会拒绝 rename（EBUSY/EPERM），Linux 虽允许但不影响本断言。
+{
+  const failRoot = path.join(root, 'fdleak');
+  const fdSrc = path.join(failRoot, 'src');
+  const fdOut = path.join(failRoot, 'out');
+  fs.mkdirSync(fdSrc, { recursive: true });
+  fs.mkdirSync(fdOut, { recursive: true });
+  for (let i = 0; i < 4; i += 1) {
+    fs.writeFileSync(path.join(fdSrc, `f${i}.bin`), crypto.randomBytes(20_000));
+  }
+
+  const fdPacked = await arch.createArchive({
+    sourceDir: fdSrc,
+    outDir: fdOut,
+    baseName: 'FDCHK',
+    volumeBytes: 16 * 1024, // 强制多卷
+  });
+
+  check('多卷打包产出 >1 卷（本用例前提）', fdPacked.volumeFiles.length > 1,
+    String(fdPacked.volumeFiles.length));
+
+  // 收尾后所有分卷都必须可被改名（= 没有残留写句柄）
+  let locked = [];
+  for (const f of fdPacked.volumeFiles) {
+    const tmp = `${f}.ren`;
+    try {
+      fs.renameSync(f, tmp);
+      fs.renameSync(tmp, f);
+    } catch (err) {
+      locked.push(`${path.basename(f)}:${err.code}`);
+    }
+  }
+  check('打包结束后没有残留写句柄（分卷可改名）', locked.length === 0, locked.join(', '));
+}
+
+// ---- 8c. 打包**失败**时必须清理半截产物
+// 旧实现 catch 里只 throw：已经落盘的前几卷留在目录里，且当前卷 fd 不关。
+// 这些半截卷会被 findVolumes 当成合法分卷凑进来，后续合并出残缺 zip。
+//
+// 稳定触发手法：把「第 2 卷」的文件名预先建成一个**目录**，
+// writer 写满第 1 卷后去 open 第 2 卷时必然 EISDIR → 进入 catch。
+{
+  const cleanRoot = path.join(root, 'failclean');
+  const cleanSrc = path.join(cleanRoot, 'src');
+  const cleanOut = path.join(cleanRoot, 'out');
+  fs.mkdirSync(cleanSrc, { recursive: true });
+  fs.mkdirSync(cleanOut, { recursive: true });
+  // 数据明显超过 volumeBytes，保证一定会尝试写第 2 卷
+  fs.writeFileSync(path.join(cleanSrc, 'a.bin'), crypto.randomBytes(12_000));
+  fs.writeFileSync(path.join(cleanSrc, 'b.bin'), crypto.randomBytes(12_000));
+  // 挡住第 2 卷
+  fs.mkdirSync(path.join(cleanOut, 'FAILCLEAN.002'), { recursive: true });
+
+  let threw = false;
+  try {
+    await arch.createArchive({
+      sourceDir: cleanSrc,
+      outDir: cleanOut,
+      baseName: 'FAILCLEAN',
+      volumeBytes: 8 * 1024, // 小卷，强制多卷
+    });
+  } catch (err) {
+    threw = /打包失败/.test(err.message);
+  }
+
+  check('打包失败时抛出明确错误', threw, String(threw));
+  const afterFail = fs.readdirSync(cleanOut).filter((n) => n.startsWith('FAILCLEAN.') && n !== 'FAILCLEAN.002');
+  check('打包失败后不留下半截分卷（否则会被当成合法卷合并）',
+    afterFail.length === 0, JSON.stringify(afterFail));
+}
+
 // ---- 9. 非法路径必须被拒绝（防止归档穿越写到目标目录之外）
 check('拒绝 .. 路径', (() => {
   try {
