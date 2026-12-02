@@ -112,6 +112,28 @@ check('adapter 暴露 volumeBytes', qa.volumeBytes === QQMAIL_VOLUME_BYTES);
 check('adapter 暴露 maxObjectBytes', qa.maxObjectBytes === QQMAIL_MAX_OBJECT_BYTES);
 check('adapter 有 displayName', typeof qa.displayName === 'string' && qa.displayName.length > 0);
 
+// ── 3b. volumeGapMs 是可选属性，缺省语义是「沿用配置」
+// 邮件后端需要卷间间隔（连发多封易被判垃圾邮件），所以不声明，走配置的 600 ms。
+check('qqmail 不声明 volumeGapMs（沿用配置的卷间间隔）',
+  qa.volumeGapMs === undefined, String(qa.volumeGapMs));
+check('不声明 volumeGapMs 不影响 assertAdapter 通过', (() => {
+  try {
+    assertAdapter({ ...missingMethod, lockRelease() {}, volumeBytes: 1024, maxObjectBytes: null });
+    return true;
+  } catch {
+    return false;
+  }
+})());
+// 显式声明时必须是合法数字（0 合法——它表示「完全不空等」，正是百度要的语义）
+check('volumeGapMs 允许为 0（不空等）', (() => {
+  try {
+    assertAdapter({ ...missingMethod, lockRelease() {}, volumeBytes: 1024, maxObjectBytes: null, volumeGapMs: 0 });
+    return true;
+  } catch {
+    return false;
+  }
+})());
+
 // ── 4. meta 校验
 const goodMeta = {
   version: {

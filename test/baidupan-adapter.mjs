@@ -108,6 +108,11 @@ check('STORAGE_KINDS 登记了 baidupan', Object.prototype.hasOwnProperty.call(S
   check('volumeBytes 是 block 的整数倍（4 MiB）', a.volumeBytes % (4 * MB) === 0);
   check('volumeBytes 是 block 的整数倍（32 MiB）', a.volumeBytes % (32 * MB) === 0);
   check('有 displayName', typeof a.displayName === 'string' && a.displayName.length > 0);
+  // 卷间间隔归 adapter：百度是硬配额不是软限流，600 ms/卷是纯损失
+  // （26 卷白等 15 s、100 卷白等 59 s，见 docs/upload-concurrency-todo.md §6）
+  check('baidupan 声明 volumeGapMs = 0（不空等）', a.volumeGapMs === 0, String(a.volumeGapMs));
+  check('volumeGapMs 是自有属性而非继承的默认值',
+    Object.prototype.hasOwnProperty.call(a, 'volumeGapMs'));
 }
 
 {
