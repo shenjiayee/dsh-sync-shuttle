@@ -242,19 +242,24 @@ check('只有空子目录时归档非空', (onlyDirsPacked?.archiveBytes || 0) >
 
 // ---- 13. 压缩策略必须按内容判断，不按扩展名
 //      用相同扩展名、不同可压缩性的数据，断言 method 不同。
+//      ⚠️ 样本必须大于 PROBE_MIN_BYTES（512 KiB），否则走不到试压分支。
 {
   const src3 = path.join(root, 'compress-src');
   fs.mkdirSync(src3, { recursive: true });
+  const BIG = 1024 * 1024; // 1 MiB，稳定高于试压门槛
   // 同一个 .bin 扩展名：随机（不可压 → store）、全零（可压 → deflate）、小文件
-  fs.writeFileSync(path.join(src3, 'noisy.bin'), crypto.randomBytes(256 * 1024));
-  fs.writeFileSync(path.join(src3, 'zeroes.bin'), Buffer.alloc(256 * 1024, 0));
+  fs.writeFileSync(path.join(src3, 'noisy.bin'), crypto.randomBytes(BIG));
+  fs.writeFileSync(path.join(src3, 'zeroes.bin'), Buffer.alloc(BIG, 0));
   fs.writeFileSync(path.join(src3, 'small.bin'), Buffer.alloc(1024, 0));
+  // 边界：刚低于门槛（512 KiB - 1）与正好等于门槛
+  fs.writeFileSync(path.join(src3, 'under-probe.bin'), crypto.randomBytes(512 * 1024 - 1));
+  fs.writeFileSync(path.join(src3, 'at-probe.bin'), crypto.randomBytes(512 * 1024));
 
   const p3 = await arch.createArchive({
     sourceDir: src3,
     outDir: path.join(root, 'compress-out'),
     baseName: 'CP',
-    volumeBytes: 1024 * 1024,
+    volumeBytes: 4 * 1024 * 1024,
   });
 
   // 从中央目录读压缩方法：0 = store，8 = deflate
@@ -281,6 +286,12 @@ check('只有空子目录时归档非空', (onlyDirsPacked?.archiveBytes || 0) >
     `method=${methodOf.get('small.bin')}`);
   check('同一扩展名得出不同 method（证明没按扩展名判定）',
     methodOf.get('noisy.bin') !== methodOf.get('zeroes.bin'));
+  // 门槛边界：低于 512 KiB 不试压 → 随机数据也走 deflate；
+  // 正好 512 KiB 进入试压 → 随机数据判定为 store。
+  check('低于试压门槛（512K-1）的随机数据不试压，走 deflate',
+    methodOf.get('under-probe.bin') === 8, `method=${methodOf.get('under-probe.bin')}`);
+  check('达到试压门槛（正好 512K）的随机数据试压后走 store',
+    methodOf.get('at-probe.bin') === 0, `method=${methodOf.get('at-probe.bin')}`);
   check('混合压缩方法的归档仍能通过 CRC 自检',
     (await arch.testArchive(p3.archiveFile)).ok === true);
 
@@ -306,6 +317,60 @@ check('只有空子目录时归档非空', (onlyDirsPacked?.archiveBytes || 0) >
   check('多卷时非末卷均为满卷', p4.volumes.slice(0, -1).every((v) => v.bytes === vb),
     p4.volumes.map((v) => v.bytes).join(','));
   check('store 之后仍然多卷', p4.volumeFiles.length > 1, String(p4.volumeFiles.length));
+}
+
+// ---- 15. 打包耗时画像必须存在且自洽
+//      用户反馈"打包慢"时要靠它定位瓶颈，所以字段齐全与数值合理是硬要求。
+{
+  const src5 = path.join(root, 'prof-src');
+  fs.mkdirSync(path.join(src5, 'sub'), { recursive: true });
+  fs.writeFileSync(path.join(src5, 'a.txt'), 'hello '.repeat(2000));
+  fs.writeFileSync(path.join(src5, 'b.bin'), crypto.randomBytes(200 * 1024));
+  fs.writeFileSync(path.join(src5, 'sub', 'c.txt'), 'x'.repeat(500));
+
+  const p5 = await arch.createArchive({
+    sourceDir: src5, outDir: path.join(root, 'prof-out'), baseName: 'PF', volumeBytes: 1024 * 1024,
+  });
+
+  const pr = p5.profile;
+  check('画像存在', Boolean(pr), String(pr));
+  check('画像 line 非空', typeof p5.profileLine === 'string' && p5.profileLine.length > 20,
+    String(p5.profileLine).slice(0, 60));
+  check('文件数与目录数正确', pr?.files === 3 && pr?.dirs === 1,
+    `files=${pr?.files} dirs=${pr?.dirs}`);
+  check('源字节数正确', pr?.sourceBytes === 2000 * 6 + 200 * 1024 + 500,
+    String(pr?.sourceBytes));
+  check('msPerFile 是正数', pr?.msPerFile > 0, String(pr?.msPerFile));
+  check('大小分布桶齐全且计数正确',
+    pr?.sizeBuckets?.['<=4K'] === 1
+      && pr?.sizeBuckets?.['<=64K'] === 1
+      && pr?.sizeBuckets?.['<=512K'] === 1,
+    JSON.stringify(pr?.sizeBuckets));
+  check('biggest 记录最大文件', pr?.biggest?.[0]?.rel === 'b.bin', JSON.stringify(pr?.biggest?.[0]));
+  check('biggest 最多 5 条', (pr?.biggest?.length || 0) <= 5, String(pr?.biggest?.length));
+  // 各分项耗时必须非负，且量级不超过总耗时（防止把嵌套区间重复累加）
+  const parts = ['statMs', 'streamCreateMs', 'zipAddMs', 'probeMs', 'diskWriteMs', 'closeMs'];
+  check('各项耗时均非负', parts.every((k) => Number.isFinite(pr?.[k]) && pr[k] >= 0),
+    parts.map((k) => `${k}=${pr?.[k]}`).join(' '));
+  check('zipAddMs 不超过总耗时', pr?.zipAddMs <= pr?.totalMs + 50,
+    `zipAdd=${pr?.zipAddMs} total=${pr?.totalMs}`);
+  check('未归因耗时不出现负数', pr?.unattributedMs >= 0, String(pr?.unattributedMs));
+  check('store 统计自洽（storedFiles<=files）', pr?.storedFiles <= pr?.files,
+    `${pr?.storedFiles}/${pr?.files}`);
+  check('归档字节与画像一致', pr?.archiveBytes === p5.archiveBytes,
+    `${pr?.archiveBytes} vs ${p5.archiveBytes}`);
+}
+
+// ---- 16. 画像不能因为缺省参数就抛错（小目录、单文件都要能跑）
+{
+  const src6 = path.join(root, 'prof-one');
+  fs.mkdirSync(src6, { recursive: true });
+  fs.writeFileSync(path.join(src6, 'only.txt'), 'single');
+  const p6 = await arch.createArchive({
+    sourceDir: src6, outDir: path.join(root, 'prof-one-out'), baseName: 'P1', volumeBytes: 1024 * 1024,
+  });
+  check('单文件目录也有完整画像', p6.profile?.files === 1 && p6.profile?.totalMs >= 0,
+    JSON.stringify({ files: p6.profile?.files, total: p6.profile?.totalMs }));
 }
 
 fs.rmSync(root, { recursive: true, force: true });
