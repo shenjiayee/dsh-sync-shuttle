@@ -1,6 +1,6 @@
 # 测试说明
 
-离线 **699 项**检查（21 套），以及需要真实凭据的联网套件。分三类：
+离线 **718 项**检查（22 套），以及需要真实凭据的联网套件。分三类：
 
 - **离线**：不需要任何凭据，`node test/xxx.mjs` 直接跑
 - **联网·邮箱**：需要 QQ 邮箱授权码（`test/e2e-online.mjs`、`test/e2e-version.mjs`）
@@ -118,7 +118,7 @@ folderPrefix='MyTest'    → MyTest-Sync-Shuttle / ...   （尾部连字符自�
 ```powershell
 cd <仓库根目录>
 
-# 离线：不需要任何凭据（21 套，699 项）
+# 离线：不需要任何凭据（22 套，718 项）
 $env:SS_PLUGIN_ROOT='<仓库根目录的绝对路径，如 E:\IdeaProjects\dsh-sync-shuttle>'
 node --preserve-symlinks --preserve-symlinks-main test\smoke-local.mjs            # 62
 node --preserve-symlinks --preserve-symlinks-main test\folder-safety.mjs          # 36
@@ -126,6 +126,7 @@ node --preserve-symlinks --preserve-symlinks-main test\capacity.mjs             
 node --preserve-symlinks --preserve-symlinks-main test\adapters.mjs               # 52
 node --preserve-symlinks --preserve-symlinks-main test\config-backup.mjs          # 18
 node --preserve-symlinks --preserve-symlinks-main test\e2e-archive.mjs            # 58
+node --preserve-symlinks --preserve-symlinks-main test\download-concurrency.mjs   # 19
 node --preserve-symlinks --preserve-symlinks-main test\load-smoke.mjs             # 19
 node --preserve-symlinks --preserve-symlinks-main test\rpc-smoke.mjs              # 53
 node --preserve-symlinks --preserve-symlinks-main test\capacity-backend.mjs       # 21
@@ -152,7 +153,7 @@ node --preserve-symlinks --preserve-symlinks-main test\baidupan-e2e.mjs         
 
 > 归档为内置纯 JS ZIP 实现，**不需要安装 7-Zip**，所以离线测试也能直接跑。
 > **`SS_PLUGIN_ROOT` 必须显式设置**（见上一节）：默认值指向 profile 下的 Junction，
-> 那个 Junction 一旦不存在或不指向当前工作区，21 套里有 9 套会直接崩在加载阶段。
+> 那个 Junction 一旦不存在或不指向当前工作区，22 套里有 9 套会直接崩在加载阶段。
 
 ## 各套测什么
 
@@ -164,6 +165,7 @@ node --preserve-symlinks --preserve-symlinks-main test\baidupan-e2e.mjs         
 | `adapters.mjs` | 52 | 存储 adapter 契约（缺方法在构造期报错、`maxObjectBytes` 可为 null、`volumeGapMs` 是可选属性且允许为 0）、qqmail 分卷常量符合实测依据、`meta` 校验（大写/短一位的哈希必须被拒）、租约状态机（陈锁判定用服务器时间、拿不到时间不许判陈、锁易主不删、空锁等满心跳） |
 | `config-backup.mjs` | 18 | 配置备份走 adapter：backup 回读校验 sha256、同机只留最新一份、list/restoreMine 语义、非 JSON 备份被拒绝、无备份时返回 null |
 | `e2e-archive.mjs` | 58 | ZIP 打包 → 切片 → CRC32 自检 → 列表 → 拼回 → 解包 → 逐文件哈希；中文路径、空文件、深层目录；数据区损坏与截断检测；路径穿越拒绝；空目录拒绝 |
+| `download-concurrency.mjs` | 19 | **下载卷级并发**：声明 `downloadConcurrency=3` 时真并发（在途 get 峰值 = 3）、未声明时严格串行（峰值 = 1）、并发下哈希不符仍中止且不触碰目标目录、续传零次 get、乱序完成但合并顺序正确（逐文件内容比对） |
 | `load-smoke.mjs` | 19 | `apply()` 不抛错、注册 `/sync-shuttle` 前缀路由、重复 apply 单例兜底、`dispose()` 干净、目录结构 |
 | `rpc-smoke.mjs` | 53 | 请求/响应信封、`rpcId` 回显、405/415/400 拒绝、未知端点 404、`settings.get` 不含 token、真实 `connection.test`、配置恢复与下载确认的回归用例 |
 | `capacity-backend.mjs` | 21 | 容量按后端区分（qqmail `exact:false` 手填 vs baidupan `/api/quota` `exact:true`）、`projects.list` 的容量字段、`configured` 按后端判断、取不到容量时回落基线而不是抛错 |
