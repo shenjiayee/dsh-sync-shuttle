@@ -146,6 +146,42 @@ check(
 );
 check('深层嵌套路径正确还原', fs.existsSync(path.join(targetDir, '照片', '2026', '子目录', '深层.txt')));
 
+// ---- 6b. mtime 必须还原（打包时写了 lastModDate，解包不能丢）
+// 内容对了但时间戳不对，会让所有基于 mtime 的下游判断失效（增量同步、构建缓存）。
+// 用一个明确的过去时刻，避免与「刚好解包时刻」混淆。
+{
+  const knownMtime = new Date('2024-03-05T06:07:08Z');
+  const probeSrc = path.join(sourceDir, 'mtime-probe.txt');
+  fs.writeFileSync(probeSrc, 'mtime probe\n');
+  fs.utimesSync(probeSrc, knownMtime, knownMtime);
+
+  const mRoot = path.join(root, 'mtime');
+  const mOut = path.join(mRoot, 'out');
+  fs.mkdirSync(mOut, { recursive: true });
+  const mp = await arch.createArchive({
+    sourceDir,
+    outDir: mOut,
+    baseName: 'MT',
+    volumeBytes: 1024 * 1024,
+  });
+  await arch.testArchive(mp.archiveFile);
+
+  // ⚠️ 多卷必须先合并：ZIP 中央目录在文件末尾，直接解包首卷必报
+  //    End of central directory not found（archive.js 的契约，README 也列了这条铁律）
+  const mMerged = path.join(mOut, 'MT-merged.zip');
+  await arch.mergeVolumes(mp.volumeFiles, mMerged);
+
+  const mTarget = path.join(mRoot, 'target');
+  await arch.extractArchive(mMerged, mTarget);
+
+  const got = fs.statSync(path.join(mTarget, 'mtime-probe.txt')).mtime;
+  // ZIP 的 DOS 时间精度是 2 秒，允许 < 2s 误差
+  const deltaMs = Math.abs(got.getTime() - knownMtime.getTime());
+  check('解包后 mtime 被还原（误差 < 2 秒）', deltaMs < 2000, `差 ${deltaMs} ms`);
+  check('mtime 不是解包时刻（说明真的还原了而非新建）', Math.abs(got.getTime() - Date.now()) > 60_000,
+    `got=${got.toISOString()}`);
+}
+
 // ---- 7. 损坏检测：改坏一个字节，自检必须失败
 const corruptDir = path.join(root, 'corrupt');
 fs.mkdirSync(corruptDir, { recursive: true });
@@ -168,6 +204,82 @@ check('归档被截断时自检失败', truncTest.ok === false, JSON.stringify(t
 const found = arch.findVolumes(outDir, 'SS-TEST01');
 check('findVolumes 找到全部分卷', found.length === packed.volumeFiles.length, `${found.length} vs ${packed.volumeFiles.length}`);
 check('findVolumes 结果按卷号升序', /\.001$/.test(found[0]), path.basename(found[0] || ''));
+
+// ---- 8b. 打包失败时必须收尾：不泄漏 fd、不留半截分卷
+// 旧实现 catch 里只 throw，VolumeSlicingWriter 正在写的那个 fd 会泄漏到进程退出；
+// Windows 上还会锁住文件，导致同 baseName 的残留清不掉。
+//
+// 判定手法：打包产出后，逐个分卷尝试「改名再改回」。
+// 句柄没关时 Windows 会拒绝 rename（EBUSY/EPERM），Linux 虽允许但不影响本断言。
+{
+  const failRoot = path.join(root, 'fdleak');
+  const fdSrc = path.join(failRoot, 'src');
+  const fdOut = path.join(failRoot, 'out');
+  fs.mkdirSync(fdSrc, { recursive: true });
+  fs.mkdirSync(fdOut, { recursive: true });
+  for (let i = 0; i < 4; i += 1) {
+    fs.writeFileSync(path.join(fdSrc, `f${i}.bin`), crypto.randomBytes(20_000));
+  }
+
+  const fdPacked = await arch.createArchive({
+    sourceDir: fdSrc,
+    outDir: fdOut,
+    baseName: 'FDCHK',
+    volumeBytes: 16 * 1024, // 强制多卷
+  });
+
+  check('多卷打包产出 >1 卷（本用例前提）', fdPacked.volumeFiles.length > 1,
+    String(fdPacked.volumeFiles.length));
+
+  // 收尾后所有分卷都必须可被改名（= 没有残留写句柄）
+  let locked = [];
+  for (const f of fdPacked.volumeFiles) {
+    const tmp = `${f}.ren`;
+    try {
+      fs.renameSync(f, tmp);
+      fs.renameSync(tmp, f);
+    } catch (err) {
+      locked.push(`${path.basename(f)}:${err.code}`);
+    }
+  }
+  check('打包结束后没有残留写句柄（分卷可改名）', locked.length === 0, locked.join(', '));
+}
+
+// ---- 8c. 打包**失败**时必须清理半截产物
+// 旧实现 catch 里只 throw：已经落盘的前几卷留在目录里，且当前卷 fd 不关。
+// 这些半截卷会被 findVolumes 当成合法分卷凑进来，后续合并出残缺 zip。
+//
+// 稳定触发手法：把「第 2 卷」的文件名预先建成一个**目录**，
+// writer 写满第 1 卷后去 open 第 2 卷时必然 EISDIR → 进入 catch。
+{
+  const cleanRoot = path.join(root, 'failclean');
+  const cleanSrc = path.join(cleanRoot, 'src');
+  const cleanOut = path.join(cleanRoot, 'out');
+  fs.mkdirSync(cleanSrc, { recursive: true });
+  fs.mkdirSync(cleanOut, { recursive: true });
+  // 数据明显超过 volumeBytes，保证一定会尝试写第 2 卷
+  fs.writeFileSync(path.join(cleanSrc, 'a.bin'), crypto.randomBytes(12_000));
+  fs.writeFileSync(path.join(cleanSrc, 'b.bin'), crypto.randomBytes(12_000));
+  // 挡住第 2 卷
+  fs.mkdirSync(path.join(cleanOut, 'FAILCLEAN.002'), { recursive: true });
+
+  let threw = false;
+  try {
+    await arch.createArchive({
+      sourceDir: cleanSrc,
+      outDir: cleanOut,
+      baseName: 'FAILCLEAN',
+      volumeBytes: 8 * 1024, // 小卷，强制多卷
+    });
+  } catch (err) {
+    threw = /打包失败/.test(err.message);
+  }
+
+  check('打包失败时抛出明确错误', threw, String(threw));
+  const afterFail = fs.readdirSync(cleanOut).filter((n) => n.startsWith('FAILCLEAN.') && n !== 'FAILCLEAN.002');
+  check('打包失败后不留下半截分卷（否则会被当成合法卷合并）',
+    afterFail.length === 0, JSON.stringify(afterFail));
+}
 
 // ---- 9. 非法路径必须被拒绝（防止归档穿越写到目标目录之外）
 check('拒绝 .. 路径', (() => {

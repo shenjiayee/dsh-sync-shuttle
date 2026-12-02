@@ -111,7 +111,7 @@ fs.writeFileSync(path.join(sourceDir, 'b.bin'), randomBytes(200 * 1024));
  * 跑一次上传，返回 { 卷数, 耗时 }。
  * 用真实 runUpload，只替换 adapter —— 这样测的是 upload.js 里的取值逻辑本身。
  */
-async function uploadOnce(storage, settings, dataDir) {
+async function uploadOnce(storage, settings, dataDir, options = {}) {
   const started = Date.now();
   const res = await runUpload({
     storage,
@@ -119,7 +119,7 @@ async function uploadOnce(storage, settings, dataDir) {
     logger: { info() {}, warn() {}, error() {}, debug() {} },
     project: `P-${randomVersionId()}`,
     localDir: sourceDir,
-    options: {},
+    options,
     reporter: {},
     dataFolder: 'Testing',
   });
@@ -210,6 +210,47 @@ function makeSettings(tag) {
   check('没有一次等待用的是配置项的值',
     sleepCalls.filter((ms) => ms === configured).length === 0,
     `配置值 ${configured} 出现了 ${sleepCalls.filter((ms) => ms === configured).length} 次`);
+}
+
+// ── 用例 4：容量看护在 usedBytes 缺失/为 0 时不能静默失效
+// 旧实现是 `if (capacityBytes > 0 && used > 0)`——调用方扫不到远端占用
+// （扫描失败、首次使用、后端不支持）时 used=0，整个容量保护就被悄悄关掉，
+// 而这恰恰是最需要拦住的时候。改成只要配了基线就检查。
+{
+  const { settings } = makeSettings('capacity');
+  const storage = createMemoryAdapter();
+
+  // ① 基线设成比源目录还小，且不传 usedBytes → 必须拒绝
+  const tiny = createSettings(
+    { dataDir: path.join(root, 'data-capacity'), capacityBytes: 1024 },
+    { env: { ...process.env, DSH_HOME: path.join(root, 'data-capacity') } },
+  );
+  let err1 = null;
+  try {
+    await uploadOnce(storage, tiny, root, {}); // 不传 usedBytes
+  } catch (e) {
+    err1 = e;
+  }
+  check('未传 usedBytes 时容量保护仍然生效（不能静默关闭）',
+    err1?.code === 'CAPACITY_EXCEEDED', err1?.code || err1?.message);
+
+  // ② 显式传 usedBytes=0 也一样
+  let err2 = null;
+  try {
+    await uploadOnce(storage, tiny, root, { usedBytes: 0 });
+  } catch (e) {
+    err2 = e;
+  }
+  check('usedBytes=0 时容量保护仍然生效', err2?.code === 'CAPACITY_EXCEEDED', err2?.code);
+
+  // ③ 基线足够大时正常放行（别把保护做成一律拒绝）
+  const big = createSettings(
+    { dataDir: path.join(root, 'data-capacity2'), capacityBytes: 10 * 1024 * 1024 * 1024 },
+    { env: { ...process.env, DSH_HOME: path.join(root, 'data-capacity2') } },
+  );
+  const { res } = await uploadOnce(storage, big, root, { usedBytes: 0 });
+  check('基线充足时正常上传（保护不是一律拒绝）', Boolean(res?.ok), JSON.stringify(res?.ok));
+  void settings;
 }
 
 // ── 清理

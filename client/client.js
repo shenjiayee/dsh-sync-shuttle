@@ -425,6 +425,7 @@ window.__ModuleLoader__.load({
 
     function ProjectsTab({
       list,
+      status,
       onUpload,
       onDownload,
       onBind,
@@ -2211,6 +2212,7 @@ window.__ModuleLoader__.load({
         tab === 'projects'
           ? h(ProjectsTab, {
               list,
+              status,
               onUpload,
               onDownload,
               onBind,

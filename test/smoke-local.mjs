@@ -88,6 +88,22 @@ check('清单解析 complete', parsed.complete === true);
 check('清单解析卷数', parsed.volumes.length === 2, String(parsed.volumes.length));
 check('清单解析字节', parsed.volumes[1].bytes === 200);
 
+// 压缩算法名的默认值必须是当前真实后端（内置 zip.js），不能是 7z 时代的遗留。
+// 这一行会进远端邮件正文——那是唯一事实来源，写错了会长期留存并与实际不符。
+check('清单 compression 默认值是 zip deflate（不是 7z 遗留值）',
+  parsed.fields.compression === 'zip deflate', String(parsed.fields.compression));
+check('清单不含 7z 字样', !/7z/i.test(body), body.slice(0, 200));
+
+// 调用方显式传值时必须以传入为准（不能被默认值盖掉）
+const bodyExplicit = env.buildManifestBody({
+  ...meta,
+  total: 1,
+  compression: 'store',
+  volumes: [{ index: 1, bytes: 10, sha256: 'e'.repeat(64) }],
+});
+check('清单 compression 尊重调用方显式传值',
+  env.parseManifestBody(bodyExplicit).fields.compression === 'store');
+
 // 损坏清单不抛异常
 const broken = env.parseManifestBody('garbage\nvolumeList:\n  1|abc|zzz\n');
 check('坏清单不抛且 complete=false', broken.complete === false);
