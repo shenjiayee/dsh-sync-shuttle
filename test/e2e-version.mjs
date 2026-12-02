@@ -42,13 +42,14 @@ const check = (name, cond, extra) => {
 const { readCred } = await import('./cred.mjs');
 const { account, token } = readCred();
 
-const dataDir = 'C:\\Users\\sjy\\.dsh\\sync-shuttle';
+// 临时 dataDir：绝不写进真实 $DSH_HOME/sync-shuttle（会覆盖生产凭据）。
+const dataDir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ss-ver-ds-')), 'sync-shuttle');
 fs.mkdirSync(dataDir, { recursive: true });
 fs.writeFileSync(path.join(dataDir, 'credentials.json'), JSON.stringify({ account, token }, null, 2), {
   mode: 0o600,
 });
 const logger = createLogger({ logsDir: path.join(dataDir, 'logs'), level: 'warn' });
-const settings = createSettings({ dataDir }, { env: { ...process.env, DSH_HOME: 'C:\\Users\\sjy\\.dsh' }, logger });
+const settings = createSettings({ dataDir }, { env: { ...process.env, DSH_HOME: path.dirname(dataDir) }, logger });
 const snap = settings.snapshot();
 
 const makeSession = async () => {

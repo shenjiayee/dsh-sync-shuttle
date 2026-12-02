@@ -363,5 +363,101 @@ function makeFakeAdapter(overrides = {}) {
   check('没锁时 status 报空闲', st.free === true && st.holder === null);
 }
 
+// ── 6. 清单聚合：同一秒两次上传不得被合并成一个版本
+//
+// 背景：Version 是**秒级** UTC 时间戳（util.versionStamp）。
+// 同一秒内跑两次上传（重试、连续点击、两台机器同时收尾）会产生相同的
+// Version 但不同的 Version-Id。若聚合键只取 project+version，
+// 两次上传的分卷会被并进同一个版本：卷号重复、sumBytes 与 archiveBytes
+// 对不上，界面上看到「字节数不符」，而 queue 里其实有两份完好的数据。
+console.log('\n=== 6. 清单聚合：同秒两版必须分开 ===');
+{
+  const { aggregateVersions, groupByProject } = await imp('manifest.js');
+
+  const mkEntry = (versionId, index, total, archiveBytes, sha) => ({
+    ref: `${versionId}#${index}`,
+    key: `P\u0000V`,
+    meta: {
+      version: {
+        project: 'P',
+        version: '20261201T101010',
+        versionId,
+        total,
+        archiveBytes,
+        archiveSha256: sha,
+        sourceFiles: 1,
+        sourceBytes: 10,
+      },
+      volume: { index, bytes: 10, sha256: 'a'.repeat(64) },
+    },
+    sizeBytes: 10,
+    createdAtMs: 1_800_000_000_000,
+  });
+
+  // 两个 versionId、同一个 Version 时间戳，各 1 卷
+  const entries = [
+    mkEntry('SS-AAAAAA', 1, 1, 10, 'b'.repeat(64)),
+    mkEntry('SS-BBBBBB', 1, 1, 10, 'c'.repeat(64)),
+  ];
+
+  const versions = aggregateVersions(entries);
+  check('同秒两版聚合成 2 个版本（不是 1 个）', versions.length === 2, `实际 ${versions.length}`);
+  check(
+    '两版各自 status=complete（没有被判成字节数不符）',
+    versions.every((v) => v.status === 'complete'),
+    versions.map((v) => `${v.versionId}:${v.status}`).join(','),
+  );
+  check(
+    '两版的 versionId 都保留下来',
+    versions.map((v) => v.versionId).sort().join(',') === 'SS-AAAAAA,SS-BBBBBB',
+    versions.map((v) => v.versionId).join(','),
+  );
+
+  const groups = groupByProject(versions);
+  check('同秒两版在同一项目下', groups.length === 1, String(groups.length));
+  check('该项目 versionCount = 2', groups[0]?.versionCount === 2, String(groups[0]?.versionCount));
+  check(
+    'latest + history 覆盖两版，没有丢版本',
+    Boolean(groups[0]?.latest) && (groups[0]?.history?.length || 0) === 1,
+    JSON.stringify({ latest: groups[0]?.latest?.versionId, hist: groups[0]?.history?.length }),
+  );
+}
+
+// ── 7. 分卷排序：≥1000 卷时不能按字典序（.1000 会排到 .999 前面）
+//
+// 分卷的顺序**就是**字节顺序，排错一位整包就坏。零填充只在 1000 以内
+// 宽度恒定，所以必须按数值比，不能直接 .sort()。
+console.log('\n=== 7. findVolumes 按卷号数值排序 ===');
+{
+  const { findVolumes } = await imp('archive.js');
+  const fsMod = await import('node:fs');
+  const osMod = await import('node:os');
+  const pathMod = await import('node:path');
+
+  const dir = fsMod.mkdtempSync(pathMod.join(osMod.tmpdir(), 'ss-fv-'));
+  try {
+    // 造出跨越 3 位/4 位边界的分卷名
+    for (const n of ['999', '1000', '1001', '998']) {
+      fsMod.writeFileSync(pathMod.join(dir, `SS-ABC.${n}`), '');
+    }
+    // 无关文件不应被收进来
+    fsMod.writeFileSync(pathMod.join(dir, 'SS-ABC.zip'), '');
+    fsMod.writeFileSync(pathMod.join(dir, 'OTHER.001'), '');
+
+    const got = findVolumes(dir, 'SS-ABC').map((p) => pathMod.basename(p));
+    check(
+      '卷号按数值升序：998,999,1000,1001',
+      got.join(',') === 'SS-ABC.998,SS-ABC.999,SS-ABC.1000,SS-ABC.1001',
+      got.join(','),
+    );
+  } finally {
+    try {
+      fsMod.rmSync(dir, { recursive: true, force: true });
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
 console.log(`\n== ${pass} 通过 / ${fail} 失败 ==`);
 process.exit(fail === 0 ? 0 : 1);

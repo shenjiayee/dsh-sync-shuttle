@@ -11,9 +11,10 @@
 //
 // 本测试用假 makeSession 验证这两层都生效。
 import fs from 'node:fs';
+import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-const { imp } = await import('./cred.mjs');
+const { imp, WORKSPACE_ROOT } = await import('./cred.mjs');
 
 let pass = 0;
 let fail = 0;
@@ -220,7 +221,11 @@ console.log('\n=== 业务错误不重试 ===');
 // ── 5. 源码级断言：两层保护都存在
 console.log('\n=== 源码断言 ===');
 {
-  const src = fs.readFileSync('D:/dsh-project/sync-shuttle/lib/storage/qqmail.js', 'utf8');
+  // 从工作区根反推，不写死本机绝对路径（以前写死 D:/dsh-project/…，换机器即崩）
+  const src = fs.readFileSync(
+    path.join(WORKSPACE_ROOT, 'lib', 'storage', 'qqmail.js'),
+    'utf8',
+  );
   check('定义了 sessionUsable（检查 client.usable）', /function sessionUsable/.test(src));
   check('sessionUsable 里判断 client.usable', /s\.client\s*&&\s*s\.client\.usable/.test(src));
   check('ensureSession 会丢弃失效会话', /dropSession\('connection lost'\)/.test(src));
