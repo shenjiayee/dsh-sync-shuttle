@@ -147,8 +147,11 @@ check(
   ),
 );
 check(
-  '下载顺序 downloading→verifying',
-  /DOWNLOAD_STAGE_ORDER\s*=\s*\[\s*'downloading'\s*,\s*'verifying'\s*\]/.test(CLIENT),
+  '下载顺序 downloading→merging→planning→extracting→mirroring→verifying',
+  // 必须列全：漏掉的阶段即使上报了 percent 也不会被画进度条
+  /DOWNLOAD_STAGE_ORDER\s*=\s*\[\s*'downloading'\s*,\s*'merging'\s*,\s*'planning'\s*,\s*'extracting'\s*,\s*'mirroring'\s*,\s*'verifying'\s*,\s*'done'\s*,?\s*\]/.test(
+    CLIENT,
+  ),
 );
 
 // ── 8. 前端渲染逻辑

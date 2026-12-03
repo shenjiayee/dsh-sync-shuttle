@@ -431,8 +431,10 @@ check('只有空子目录时归档非空', (onlyDirsPacked?.archiveBytes || 0) >
   check('store 之后仍然多卷', p4.volumeFiles.length > 1, String(p4.volumeFiles.length));
 }
 
-// ---- 15. 打包耗时画像必须存在且自洽
-//      用户反馈"打包慢"时要靠它定位瓶颈，所以字段齐全与数值合理是硬要求。
+// ---- 15. 打包结果不再携带耗时画像（该诊断功能已移除）
+//      画像曾是开发期定位瓶颈用的埋点，随用户反馈"不需要"而删除。
+//      这里守住两条：①返回值里没有 profile/profileLine 残留字段；
+//      ②移除画像后返回结构仍然完整、可用（别把有用的字段一起删掉）。
 {
   const src5 = path.join(root, 'prof-src');
   fs.mkdirSync(path.join(src5, 'sub'), { recursive: true });
@@ -444,36 +446,19 @@ check('只有空子目录时归档非空', (onlyDirsPacked?.archiveBytes || 0) >
     sourceDir: src5, outDir: path.join(root, 'prof-out'), baseName: 'PF', volumeBytes: 1024 * 1024,
   });
 
-  const pr = p5.profile;
-  check('画像存在', Boolean(pr), String(pr));
-  check('画像 line 非空', typeof p5.profileLine === 'string' && p5.profileLine.length > 20,
-    String(p5.profileLine).slice(0, 60));
-  check('文件数与目录数正确', pr?.files === 3 && pr?.dirs === 1,
-    `files=${pr?.files} dirs=${pr?.dirs}`);
-  check('源字节数正确', pr?.sourceBytes === 2000 * 6 + 200 * 1024 + 500,
-    String(pr?.sourceBytes));
-  check('msPerFile 是正数', pr?.msPerFile > 0, String(pr?.msPerFile));
-  check('大小分布桶齐全且计数正确',
-    pr?.sizeBuckets?.['<=4K'] === 1
-      && pr?.sizeBuckets?.['<=64K'] === 1
-      && pr?.sizeBuckets?.['<=512K'] === 1,
-    JSON.stringify(pr?.sizeBuckets));
-  check('biggest 记录最大文件', pr?.biggest?.[0]?.rel === 'b.bin', JSON.stringify(pr?.biggest?.[0]));
-  check('biggest 最多 5 条', (pr?.biggest?.length || 0) <= 5, String(pr?.biggest?.length));
-  // 各分项耗时必须非负，且量级不超过总耗时（防止把嵌套区间重复累加）
-  const parts = ['statMs', 'streamCreateMs', 'zipAddMs', 'probeMs', 'diskWriteMs', 'closeMs'];
-  check('各项耗时均非负', parts.every((k) => Number.isFinite(pr?.[k]) && pr[k] >= 0),
-    parts.map((k) => `${k}=${pr?.[k]}`).join(' '));
-  check('zipAddMs 不超过总耗时', pr?.zipAddMs <= pr?.totalMs + 50,
-    `zipAdd=${pr?.zipAddMs} total=${pr?.totalMs}`);
-  check('未归因耗时不出现负数', pr?.unattributedMs >= 0, String(pr?.unattributedMs));
-  check('store 统计自洽（storedFiles<=files）', pr?.storedFiles <= pr?.files,
-    `${pr?.storedFiles}/${pr?.files}`);
-  check('归档字节与画像一致', pr?.archiveBytes === p5.archiveBytes,
-    `${pr?.archiveBytes} vs ${p5.archiveBytes}`);
+  check('不再返回 profile 字段', !('profile' in p5), Object.keys(p5).join(','));
+  check('不再返回 profileLine 字段', !('profileLine' in p5), Object.keys(p5).join(','));
+  check('返回结构仍完整', Boolean(p5.archiveFile && p5.volumes?.length && p5.archiveBytes > 0),
+    JSON.stringify({ file: Boolean(p5.archiveFile), vols: p5.volumes?.length, bytes: p5.archiveBytes }));
+  check('archiveBytes 与分卷字节之和一致',
+    p5.archiveBytes === p5.volumes.reduce((s, v) => s + v.bytes, 0),
+    `${p5.archiveBytes} vs ${p5.volumes.reduce((s, v) => s + v.bytes, 0)}`);
+  check('目录条目数仍然上报', p5.directoryCount === 1, String(p5.directoryCount));
+  check('skipped 仍是空数组（没有不可打包条目）',
+    Array.isArray(p5.skipped) && p5.skipped.length === 0, JSON.stringify(p5.skipped));
 }
 
-// ---- 16. 画像不能因为缺省参数就抛错（小目录、单文件都要能跑）
+// ---- 16. 移除画像后，极小目录与单文件仍然能正常打包
 {
   const src6 = path.join(root, 'prof-one');
   fs.mkdirSync(src6, { recursive: true });
@@ -481,8 +466,9 @@ check('只有空子目录时归档非空', (onlyDirsPacked?.archiveBytes || 0) >
   const p6 = await arch.createArchive({
     sourceDir: src6, outDir: path.join(root, 'prof-one-out'), baseName: 'P1', volumeBytes: 1024 * 1024,
   });
-  check('单文件目录也有完整画像', p6.profile?.files === 1 && p6.profile?.totalMs >= 0,
-    JSON.stringify({ files: p6.profile?.files, total: p6.profile?.totalMs }));
+  check('单文件目录也能打包', p6.volumes?.length === 1 && p6.archiveBytes > 0,
+    JSON.stringify({ vols: p6.volumes?.length, bytes: p6.archiveBytes }));
+  check('单文件目录不产出 profile', !('profile' in p6), Object.keys(p6).join(','));
 }
 
 fs.rmSync(root, { recursive: true, force: true });
