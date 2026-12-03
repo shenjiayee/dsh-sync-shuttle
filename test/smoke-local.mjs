@@ -92,7 +92,15 @@ check('清单解析字节', parsed.volumes[1].bytes === 200);
 // 这一行会进远端邮件正文——那是唯一事实来源，写错了会长期留存并与实际不符。
 check('清单 compression 默认值是 zip deflate（不是 7z 遗留值）',
   parsed.fields.compression === 'zip deflate', String(parsed.fields.compression));
-check('清单不含 7z 字样', !/7z/i.test(body), body.slice(0, 200));
+// ⚠️ 不能用 /7z/i 直接扫正文：created 是 ISO 时间戳，
+// 毫秒末位恰好是 7 且带 UTC 的 Z 时会拼出 "...247Z"，被 /7z/i 当成分卷后缀命中，
+// 约 10% 概率误报（实测 15 次跑挂 2 次）。只查机器解析用的那几个字段。
+const machineFields = [
+  parsed.fields.compression,
+  parsed.fields.encrypted,
+  parsed.fields.volumes,
+].join(' ');
+check('清单机器字段不含 7z 字样', !/7z/i.test(machineFields), machineFields);
 
 // 调用方显式传值时必须以传入为准（不能被默认值盖掉）
 const bodyExplicit = env.buildManifestBody({

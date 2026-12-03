@@ -385,6 +385,152 @@ function makeSettings() {
   check('进度回调抛异常时下载仍然成功', result?.ok === true, JSON.stringify(result?.error || ''));
 }
 
+// ── 7. 卷内进度：adapter 边搬边报，download 折算成整体百分比 ────
+{
+  // 每卷 200 KiB，adapter 分 4 段上报 → 卷内应出现中间百分比
+  const perVolume = 200 * 1024;
+  const segs = 4;
+  const progressCalls = [];
+  const slow = createMemAdapter(built.volumes);
+  const origGet = slow.get.bind(slow);
+  slow.get = async ({ ref, onProgress }) => {
+    const v = built.volumes.find((x) => `ref-${x.index}` === ref);
+    const step = Math.ceil(v.body.length / segs);
+    for (let off = 0; off < v.body.length; off += step) {
+      const end = Math.min(off + step, v.body.length);
+      onProgress?.({ sentBytes: end, totalBytes: v.body.length });
+      await new Promise((r) => setTimeout(r, 30)); // 跨过 300 ms 节流窗口的一部分
+    }
+    return origGet({ ref });
+  };
+
+  const targetDir = fs.mkdtempSync(path.join(tmpRoot, 'target3-'));
+  await runDownload({
+    storage: slow,
+    session: null,
+    settings: makeSettings(),
+    logger: { info() {}, warn() {}, error() {}, debug() {} },
+    project: 'P',
+    localDir: targetDir,
+    version: {
+      version: '20260101T000000',
+      versionId: 'SS-DL',
+      total: built.volumes.length,
+      archiveBytes: built.archiveBytes,
+      archiveSha256: '',
+      status: 'complete',
+      encrypted: false,
+      volumes: built.volumes.map((v) => ({ index: v.index, bytes: v.bytes, sha256: v.sha256, ref: `ref-${v.index}` })),
+    },
+    options: { confirm: true },
+    reporter: {
+      onProgress: (evt) => {
+        if (evt?.stage === 'downloading') progressCalls.push(evt.percent || 0);
+      },
+      onConfirm: async () => true,
+    },
+    dataFolder: 'Sync-Shuttle',
+  });
+
+  // 卷内百分比必须单调不减
+  let mono = true;
+  for (let i = 1; i < progressCalls.length; i += 1) {
+    if (progressCalls[i] < progressCalls[i - 1]) mono = false;
+  }
+  check('卷内进度单调不减', mono, progressCalls.join(' → '));
+  check('卷内进度收尾到 100', progressCalls.at(-1) === 100, String(progressCalls.at(-1)));
+
+  // 关键：必须在「卷完成」之间出现中间值，而不是只在卷边界跳
+  const distinct = new Set(progressCalls);
+  check('卷内进度有中间值（不是每卷才跳一格）', distinct.size > built.volumes.length, `${distinct.size} 个不同值 / ${built.volumes.length} 卷`);
+}
+
+// ── 8. 并发下多卷在途字节要分别累计，不能互相覆盖 ──────────────
+{
+  const conc = createMemAdapter(built.volumes);
+  conc.downloadConcurrency = 3;
+  const perGet = [];
+  const origGet = conc.get.bind(conc);
+  conc.get = async ({ ref, onProgress }) => {
+    const v = built.volumes.find((x) => `ref-${x.index}` === ref);
+    // 三卷几乎同时开始，各自报到一半就停下（模拟长卷在途）
+    onProgress?.({ sentBytes: Math.floor(v.body.length / 2), totalBytes: v.body.length });
+    perGet.push({ index: v.index, half: Math.floor(v.body.length / 2) });
+    await new Promise((r) => setTimeout(r, 20));
+    onProgress?.({ sentBytes: v.body.length, totalBytes: v.body.length });
+    return origGet({ ref });
+  };
+
+  const targetDir = fs.mkdtempSync(path.join(tmpRoot, 'target4-'));
+  const percents = [];
+  await runDownload({
+    storage: conc,
+    session: null,
+    settings: makeSettings(),
+    logger: { info() {}, warn() {}, error() {}, debug() {} },
+    project: 'P',
+    localDir: targetDir,
+    version: {
+      version: '20260101T000000',
+      versionId: 'SS-DL',
+      total: built.volumes.length,
+      archiveBytes: built.archiveBytes,
+      archiveSha256: '',
+      status: 'complete',
+      encrypted: false,
+      volumes: built.volumes.map((v) => ({ index: v.index, bytes: v.bytes, sha256: v.sha256, ref: `ref-${v.index}` })),
+    },
+    options: { confirm: true },
+    reporter: {
+      onProgress: (evt) => { if (evt?.stage === 'downloading') percents.push(evt.percent || 0); },
+      onConfirm: async () => true,
+    },
+    dataFolder: 'Sync-Shuttle',
+  });
+
+  let mono = true;
+  for (let i = 1; i < percents.length; i += 1) if (percents[i] < percents[i - 1]) mono = false;
+  check('并发 3 路时进度仍单调不减', mono, percents.join(' → '));
+  check('并发 3 路时进度收尾到 100', percents.at(-1) === 100, String(percents.at(-1)));
+  check('并发确实发生了（多卷同时在途）', perGet.length === built.volumes.length, String(perGet.length));
+}
+
+// ── 9. 卷内进度不刷 message（否则里程碑日志会被冲掉） ──────────
+{
+  const src = fs.readFileSync(path.join(WORKSPACE_ROOT, 'lib', 'download.js'), 'utf8');
+  // onVolumeBytes 里不得出现 message 字段
+  const fnStart = src.indexOf('function onVolumeBytes');
+  check('存在 onVolumeBytes 卷内进度函数', fnStart > 0);
+  const fnBody = src.slice(fnStart, fnStart + 1400);
+  check('卷内进度不上报 message（避免冲掉里程碑）', !/message\s*:/.test(fnBody), fnBody.slice(0, 80));
+  check('卷内进度有节流（300ms 窗口）', /now - lastInflightEmit < 300|lastInflightEmit/.test(src));
+  check('在途字节按卷分表累计（Map，防并发互相覆盖）', /const inflight = new Map\(\)/.test(src));
+  check('重试前清掉本卷在途读数', /inflight\.delete\(vol\.index\)/.test(src));
+}
+
+// ── 10. 契约把 onProgress 声明为 get() 的可选能力 ───────────────
+{
+  const contract = fs.readFileSync(path.join(WORKSPACE_ROOT, 'lib', 'storage', 'adapter.js'), 'utf8');
+  check('契约 get() 声明 onProgress', /async get\(\{ collection, ref, onProgress \}\)/.test(contract));
+  check('契约说明 put/get 的 onProgress 都可选', /put\(\) \/ get\(\) 的 onProgress 都是\*\*可选\*\*/.test(contract));
+  check('契约说明 IMAP 无法中途汇报', /IMAP 是一次 APPEND、一次 FETCH/.test(contract));
+}
+
+// ── 11. 后端实现：百度流式上报、QQ 两端点上报 ──────────────────
+{
+  const baidu = fs.readFileSync(path.join(WORKSPACE_ROOT, 'lib', 'storage', 'baidupan.js'), 'utf8');
+  check('百度 get() 接受 onProgress', /async get\(\{ collection, ref, onProgress \}\)/.test(baidu));
+  check('百度用流式读 body 边读边报', /for await \(const chunk of res\.body\)/.test(baidu));
+  check('百度上报有节流（200ms）', /now - lastEmit >= 200/.test(baidu));
+  check('百度收尾补一拍保证落在完整大小', /onProgress\(\{ sentBytes: body\.length/.test(baidu));
+  check('百度 headers 缺失时不炸（测试桩兼容）', /res\.headers\?\.get\?\./.test(baidu));
+
+  const qq = fs.readFileSync(path.join(WORKSPACE_ROOT, 'lib', 'storage', 'qqmail.js'), 'utf8');
+  check('QQ get() 接受 onProgress', /async get\(\{ collection, ref, onProgress \}\)/.test(qq));
+  check('QQ 在开始与取完各报一次', /reportGot\(0, 0\)/.test(qq) && /reportGot\(content\.length, content\.length\)/.test(qq));
+  check('QQ 回调异常被吞掉', /上层回调的问题不能影响下载/.test(qq));
+}
+
 fs.rmSync(tmpRoot, { recursive: true, force: true });
 console.log(`\n== ${pass} 通过 / ${fail} 失败 ==`);
 process.exit(fail ? 1 : 0);

@@ -79,7 +79,7 @@ const UPLOAD_SRC = fs.readFileSync(path.join(WORKSPACE_ROOT, 'lib', 'upload.js')
   check('不实现 onProgress 的 adapter 通过契约校验（可选能力）', ok, err);
 
   // 契约文档必须写明它是可选的
-  check('契约注释声明 onProgress 是可选的', /onProgress 是\*\*可选\*\*/.test(ADAPTER_SRC));
+  check('契约注释声明 onProgress 是可选的', /onProgress 都是\*\*可选\*\*/.test(ADAPTER_SRC));
   check('契约注释给出 sentBytes/totalBytes 形状', /sentBytes, totalBytes/.test(ADAPTER_SRC));
 }
 
