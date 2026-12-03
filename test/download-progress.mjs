@@ -1,0 +1,294 @@
+// 离线：下载侧三个长阶段的进度（merging / extracting / mirroring）。
+//
+// 背景：这三个阶段以前完全没有 percent，界面只显示一行静止文字：
+//   · merging     拼包（读一遍写一遍）+ 整包 SHA-256（再读一遍）
+//   · extracting  解包，几万个文件逐个开句柄写入 —— 下载链路最慢的一步
+//   · mirroring   删除多余文件，逐个 rmSync
+// GB 级归档上光这三步就要几分钟，用户完全无法判断是否卡死。
+//
+// 本测试用**真实 runDownload + 内存假 adapter** 走完整链路，验证：
+//   1. 三个阶段都上报了 percent，且单调不减、不超 100%、收尾到 100%
+//   2. merging 的进度覆盖「合并 + 整包哈希」两段，不是只报合并
+//   3. extracting 上报文件计数（第 k/N 个）
+//   4. mirroring 按文件个数推进
+//   5. 前端 DOWNLOAD_STAGE_ORDER 列全了这些阶段（否则有进度也不画）
+//   6. 底层函数（mergeVolumes / extractArchive / sha256File）都支持 onProgress
+//   7. 回调抛异常不影响下载
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import crypto from 'node:crypto';
+
+const { imp, WORKSPACE_ROOT } = await import('./cred.mjs');
+
+let pass = 0;
+let fail = 0;
+const check = (name, cond, extra) => {
+  if (cond) {
+    pass += 1;
+    console.log(`ok   ${name}`);
+  } else {
+    fail += 1;
+    console.log(`FAIL ${name}${extra ? ' :: ' + String(extra).slice(0, 300) : ''}`);
+  }
+};
+
+const { createArchive, mergeVolumes, extractArchive } = await imp('archive.js');
+const { runDownload } = await imp('download.js');
+const { sha256File } = await imp('util.js');
+
+const sha256 = (b) => crypto.createHash('sha256').update(b).digest('hex');
+const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ss-dl-progress-'));
+
+// ── 1. 底层函数支持 onProgress ──────────────────────────────────
+{
+  // sha256File
+  const f = path.join(tmpRoot, 'hash.bin');
+  const buf = crypto.randomBytes(300 * 1024);
+  fs.writeFileSync(f, buf);
+  const shaSamples = [];
+  const got = await sha256File(f, {
+    onProgress: ({ doneBytes, totalBytes }) => shaSamples.push({ doneBytes, totalBytes }),
+  });
+  check('sha256File 上报了进度', shaSamples.length > 0, `${shaSamples.length} 次`);
+  check('sha256File 进度单调', shaSamples.every((s, i) => i === 0 || s.doneBytes >= shaSamples[i - 1].doneBytes));
+  check('sha256File 总量正确', shaSamples[shaSamples.length - 1].totalBytes === buf.length);
+  check('sha256File 结果仍正确', got === sha256(buf));
+
+  // mergeVolumes
+  const a = path.join(tmpRoot, 'v1');
+  const b = path.join(tmpRoot, 'v2');
+  const pa = crypto.randomBytes(100 * 1024);
+  const pb = crypto.randomBytes(60 * 1024);
+  fs.writeFileSync(a, pa);
+  fs.writeFileSync(b, pb);
+  const merged = path.join(tmpRoot, 'merged.bin');
+  const mSamples = [];
+  await mergeVolumes([a, b], merged, {
+    onProgress: ({ doneBytes, totalBytes }) => mSamples.push({ doneBytes, totalBytes }),
+  });
+  check('mergeVolumes 上报了进度', mSamples.length > 0, `${mSamples.length} 次`);
+  check('mergeVolumes 进度单调', mSamples.every((s, i) => i === 0 || s.doneBytes >= mSamples[i - 1].doneBytes));
+  check('mergeVolumes 总量 = 两卷之和', mSamples[0].totalBytes === pa.length + pb.length,
+    `${mSamples[0].totalBytes} vs ${pa.length + pb.length}`);
+  check('mergeVolumes 收尾 = 总量', mSamples[mSamples.length - 1].doneBytes === pa.length + pb.length);
+
+  // 不传 onProgress 时行为不变（向后兼容）
+  const merged2 = path.join(tmpRoot, 'merged2.bin');
+  await mergeVolumes([a, b], merged2);
+  check('mergeVolumes 不传 onProgress 仍工作',
+    fs.readFileSync(merged2).equals(Buffer.concat([pa, pb])));
+}
+
+// ── 2. 构造真实多卷归档 ────────────────────────────────────────
+async function buildVersion() {
+  const srcDir = fs.mkdtempSync(path.join(tmpRoot, 'src-'));
+  // 多个中等文件：既有足够的解包文件数，又能切出多卷
+  const fileCount = 12;
+  for (let i = 0; i < fileCount; i += 1) {
+    fs.writeFileSync(path.join(srcDir, `f${String(i).padStart(2, '0')}.bin`), crypto.randomBytes(80 * 1024));
+  }
+  const outDir = fs.mkdtempSync(path.join(tmpRoot, 'out-'));
+  const packed = await createArchive({
+    sourceDir: srcDir, outDir, baseName: 'SS-DL', volumeBytes: 200 * 1024, level: 0,
+  });
+  const volumes = packed.volumeFiles.map((file, i) => {
+    const body = fs.readFileSync(file);
+    return { index: i + 1, file, body, bytes: body.length, sha256: sha256(body) };
+  });
+  // 整包哈希 = 按顺序拼接所有分卷后的 SHA-256（分卷就是同一 zip 的连续字节）
+  const whole = sha256(Buffer.concat(volumes.map((v) => v.body)));
+  return { srcDir, volumes, archiveBytes: packed.archiveBytes, archiveSha256: whole, fileCount };
+}
+
+const built = await buildVersion();
+check('归档切出多卷（>1 才有意义）', built.volumes.length > 1, `${built.volumes.length} 卷`);
+
+// ── 3. 内存假 adapter（只读够 runDownload 用） ─────────────────
+function createMemAdapter(volumes) {
+  const byRef = new Map(volumes.map((v) => [`ref-${v.index}`, v]));
+  const totalBytes = volumes.reduce((s, v) => s + v.bytes, 0);
+  return {
+    id: 'memory',
+    displayName: '内存',
+    volumeBytes: 200 * 1024,
+    maxObjectBytes: null,
+    async open() {},
+    async close() {},
+    async ping() { return { ok: true }; },
+    async list() {
+      return volumes.map((v) => ({
+        ref: `ref-${v.index}`,
+        key: `k${v.index}`,
+        meta: {
+          version: {
+            project: 'P',
+            version: '20260101T000000',
+            versionId: 'SS-DL',
+            total: volumes.length,
+            archiveBytes: totalBytes,
+            archiveSha256: '',
+            sourceFiles: volumes.length,
+            sourceBytes: 0,
+            encrypted: false,
+            keepPrev: false,
+          },
+          volume: { index: v.index, bytes: v.bytes, sha256: v.sha256 },
+        },
+        sizeBytes: v.bytes,
+        createdAtMs: 1,
+      }));
+    },
+    async get({ ref }) {
+      const v = byRef.get(ref);
+      if (!v) throw new Error(`没有 ${ref}`);
+      await new Promise((r) => setTimeout(r, 5));
+      return { key: `k${v.index}`, meta: {}, body: v.body };
+    },
+    async remove() { return { removed: 0 }; },
+    async lockTryCreate() { return { acquired: true }; },
+    async lockInspect() { return null; },
+    async lockRenew() { return { ok: true }; },
+    async lockRelease() { return { released: true }; },
+    async capacity() { return { totalBytes: 10 ** 9, exact: false, note: '测试' }; },
+  };
+}
+
+/** runDownload 只需要这些字段的最小实现。 */
+function makeSettings() {
+  const fetchDir = fs.mkdtempSync(path.join(tmpRoot, 'fetch-'));
+  return {
+    snapshot: () => ({ archiveLevel: 0 }),
+    paths: { fetchDir },
+  };
+}
+
+// ── 4. 真实 runDownload：三个阶段都要有进度 ────────────────────
+{
+  const targetDir = fs.mkdtempSync(path.join(tmpRoot, 'target-'));
+  // 预先放几个「包里没有」的文件，制造 mirroring 工作量
+  for (let i = 0; i < 30; i += 1) {
+    fs.writeFileSync(path.join(targetDir, `extra-${i}.tmp`), 'x');
+  }
+
+  const byStage = new Map(); // stage -> [{percent, ...}]
+  const reporter = {
+    onProgress: (evt) => {
+      if (!evt.stage) return;
+      if (!byStage.has(evt.stage)) byStage.set(evt.stage, []);
+      byStage.get(evt.stage).push(evt);
+    },
+    onConfirm: async () => true,
+  };
+
+  const result = await runDownload({
+    storage: createMemAdapter(built.volumes),
+    session: null,
+    settings: makeSettings(),
+    logger: { info() {}, warn() {}, error() {}, debug() {} },
+    project: 'P',
+    localDir: targetDir,
+    version: {
+      version: '20260101T000000',
+      versionId: 'SS-DL',
+      total: built.volumes.length,
+      archiveBytes: built.archiveBytes,
+      // ⚠️ 必须给真实的整包哈希，否则 runDownload 走「无哈希」分支，
+      //    「merging 覆盖整包校验」这条断言就测不到了（第一版就漏在这）。
+      archiveSha256: built.archiveSha256,
+      status: 'complete',
+      encrypted: false,
+      volumes: built.volumes.map((v) => ({ index: v.index, bytes: v.bytes, sha256: v.sha256, ref: `ref-${v.index}` })),
+    },
+    options: { confirm: true },
+    reporter,
+    dataFolder: 'Sync-Shuttle',
+  });
+
+  check('runDownload 成功', result?.ok === true, JSON.stringify(result?.error || ''));
+
+  for (const stage of ['merging', 'extracting', 'mirroring']) {
+    const evts = byStage.get(stage) || [];
+    const pcts = evts.filter((e) => typeof e.percent === 'number').map((e) => e.percent);
+    check(`${stage} 上报了 percent`, pcts.length > 0, `${pcts.length} 次`);
+    check(`${stage} percent 单调不减`, pcts.every((p, i) => i === 0 || p >= pcts[i - 1]), pcts.join(','));
+    check(`${stage} percent 不超 100`, pcts.every((p) => p <= 100), `峰值 ${Math.max(...pcts, 0)}`);
+    check(`${stage} 收尾到 100%`, pcts[pcts.length - 1] === 100, `${pcts[pcts.length - 1]}`);
+    if (pcts.length) {
+      const uniq = pcts.filter((p, i) => i === 0 || p !== pcts[i - 1]);
+      console.log(`   ${stage} 轨迹: ${uniq.slice(0, 15).join(' → ')}${uniq.length > 15 ? ' …' : ''}`);
+    }
+  }
+
+  // merging 必须覆盖「合并 + 哈希」两段
+  const mergingEvts = (byStage.get('merging') || []).filter((e) => typeof e.message === 'string');
+  check('merging 覆盖了整包哈希阶段',
+    mergingEvts.some((e) => /SHA-256/.test(e.message)),
+    mergingEvts.map((e) => e.message).slice(-3).join(' | '));
+
+  // extracting 必须报文件计数
+  const extEvts = (byStage.get('extracting') || []).filter((e) => typeof e.fileDone === 'number');
+  check('extracting 上报了文件计数', extEvts.length > 0, `${extEvts.length} 次`);
+  check('extracting 文件计数收尾 = 总数',
+    extEvts.length > 0 && extEvts[extEvts.length - 1].fileDone === extEvts[extEvts.length - 1].fileTotal,
+    JSON.stringify(extEvts.slice(-1)[0] || {}));
+
+  // mirroring 必须按个数推进
+  const mirEvts = (byStage.get('mirroring') || []).filter((e) => typeof e.fileDone === 'number');
+  check('mirroring 按文件个数推进', mirEvts.length > 0, `${mirEvts.length} 次`);
+
+  check('确实删除了多余文件', result.deleted > 0, `${result.deleted} 个`);
+  check('确实写入了文件', result.filesWritten === built.fileCount, `${result.filesWritten} vs ${built.fileCount}`);
+}
+
+// ── 5. 前端阶段顺序必须列全（否则有进度也不画） ────────────────
+{
+  const CLIENT = fs.readFileSync(path.join(WORKSPACE_ROOT, 'client', 'client.js'), 'utf8');
+  const m = /const DOWNLOAD_STAGE_ORDER = \[([\s\S]*?)\]/.exec(CLIENT);
+  const order = m ? m[1].split(',').map((s) => s.trim().replace(/['"]/g, '')).filter(Boolean) : [];
+  check('DOWNLOAD_STAGE_ORDER 存在', order.length > 0, order.join(','));
+  for (const stage of ['merging', 'extracting', 'mirroring']) {
+    check(`DOWNLOAD_STAGE_ORDER 含 ${stage}`, order.includes(stage), order.join(','));
+  }
+  // 顺序必须是执行顺序（downloading 在 merging 之前，extracting 在 mirroring 之前）
+  check('阶段顺序符合执行顺序',
+    order.indexOf('downloading') < order.indexOf('merging')
+      && order.indexOf('merging') < order.indexOf('extracting')
+      && order.indexOf('extracting') < order.indexOf('mirroring'),
+    order.join(' → '));
+}
+
+// ── 6. 回调抛异常不得影响下载 ──────────────────────────────────
+{
+  const targetDir = fs.mkdtempSync(path.join(tmpRoot, 'target2-'));
+  const result = await runDownload({
+    storage: createMemAdapter(built.volumes),
+    session: null,
+    settings: makeSettings(),
+    logger: { info() {}, warn() {}, error() {}, debug() {} },
+    project: 'P',
+    localDir: targetDir,
+    version: {
+      version: '20260101T000000',
+      versionId: 'SS-DL',
+      total: built.volumes.length,
+      archiveBytes: built.archiveBytes,
+      archiveSha256: '',
+      status: 'complete',
+      encrypted: false,
+      volumes: built.volumes.map((v) => ({ index: v.index, bytes: v.bytes, sha256: v.sha256, ref: `ref-${v.index}` })),
+    },
+    options: { confirm: true },
+    reporter: {
+      // 每条进度回调都抛异常
+      onProgress: () => { throw new Error('界面炸了'); },
+      onConfirm: async () => true,
+    },
+    dataFolder: 'Sync-Shuttle',
+  });
+  check('进度回调抛异常时下载仍然成功', result?.ok === true, JSON.stringify(result?.error || ''));
+}
+
+fs.rmSync(tmpRoot, { recursive: true, force: true });
+console.log(`\n== ${pass} 通过 / ${fail} 失败 ==`);
+process.exit(fail ? 1 : 0);

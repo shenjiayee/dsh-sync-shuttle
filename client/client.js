@@ -779,8 +779,26 @@ window.__ModuleLoader__.load({
 
     /** 一次上传会依次经过的阶段，用于按顺序画多条进度条。 */
     const UPLOAD_STAGE_ORDER = ['packing', 'hashing', 'uploading', 'verifying'];
-    /** 下载只经历这两个阶段。 */
-    const DOWNLOAD_STAGE_ORDER = ['downloading', 'verifying'];
+    /**
+     * 下载经历的阶段，按实际执行顺序。
+     *
+     * ⚠️ 这里必须列全，否则后面的阶段即使上报了 percent 也不会画进度条。
+     *    早先只列了 downloading / verifying，而 merging（拼包+整包哈希）、
+     *    extracting（解包几万个文件）、mirroring（删除多余文件）才是
+     *    真正耗时的三步 —— 它们当时完全没有进度可看。
+     *
+     * planning 也列进来：它要读归档索引 + 扫本地目录做差异比对，
+     * 大目录下同样要几秒。
+     */
+    const DOWNLOAD_STAGE_ORDER = [
+      'downloading',
+      'merging',
+      'planning',
+      'extracting',
+      'mirroring',
+      'verifying',
+      'done',
+    ];
 
     function JobPanel({ job, onDismiss, onResolve }) {
       const [pass, setPass] = useState('');
