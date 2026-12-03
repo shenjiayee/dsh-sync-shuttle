@@ -241,6 +241,102 @@ function makeSettings() {
   check('确实写入了文件', result.filesWritten === built.fileCount, `${result.filesWritten} vs ${built.fileCount}`);
 }
 
+// ── 4b. 速率与剩余时间（downloading + 三个本地阶段） ────────────
+// 每个阶段都要能显示「跑得多快」。downloading 是网络速率，另外三个是
+// 本地工作量速率（字节或个数），量纲不同但都必须有；且阶段收尾时
+// 不能再报速率与剩余（已经结束了，报「剩 0 秒」只会误导）。
+{
+  const CLIENT = fs.readFileSync(path.join(WORKSPACE_ROOT, 'client', 'client.js'), 'utf8');
+  check('前端渲染速率', /info\.rate/.test(CLIENT));
+  check('前端渲染剩余时间', /info\.eta/.test(CLIENT));
+  check('前端只在当前阶段显示速率', /isCurrent && info\.rate/.test(CLIENT));
+  // rpc 层必须在 100% 时清掉 rate/eta，否则倒数第二条会永久挂在界面上
+  const RPC = fs.readFileSync(path.join(WORKSPACE_ROOT, 'lib', 'web-rpc.js'), 'utf8');
+  check('rpc 层在阶段收尾时清空 rate/eta',
+    /evt\.percent >= 100\)\s*\{\s*cur\.rate = '';\s*cur\.eta = '';/.test(RPC));
+
+  // 真实 runDownload：adapter 每卷人为耗时 120 ms，让 downloading 跨过采样窗口
+  const targetDir = fs.mkdtempSync(path.join(tmpRoot, 'target-rate-'));
+  for (let i = 0; i < 400; i += 1) {
+    fs.writeFileSync(path.join(targetDir, `extra-${i}.tmp`), 'x');
+  }
+  const slowAdapter = createMemAdapter(built.volumes);
+  const rawGet = slowAdapter.get.bind(slowAdapter);
+  slowAdapter.get = async (arg) => {
+    await new Promise((r) => setTimeout(r, 120));
+    return rawGet(arg);
+  };
+
+  const byStage = new Map();
+  const result = await runDownload({
+    storage: slowAdapter,
+    session: null,
+    settings: makeSettings(),
+    logger: { info() {}, warn() {}, error() {}, debug() {} },
+    project: 'P',
+    localDir: targetDir,
+    version: {
+      version: '20260101T000000',
+      versionId: 'SS-DL',
+      total: built.volumes.length,
+      archiveBytes: built.archiveBytes,
+      archiveSha256: built.archiveSha256,
+      status: 'complete',
+      encrypted: false,
+      volumes: built.volumes.map((v) => ({ index: v.index, bytes: v.bytes, sha256: v.sha256, ref: `ref-${v.index}` })),
+    },
+    options: { confirm: true },
+    reporter: {
+      onProgress: (evt) => {
+        if (!evt.stage) return;
+        if (!byStage.has(evt.stage)) byStage.set(evt.stage, []);
+        byStage.get(evt.stage).push(evt);
+      },
+      onConfirm: async () => true,
+    },
+    dataFolder: 'Sync-Shuttle',
+  });
+  check('（速率场景）runDownload 成功', result?.ok === true, JSON.stringify(result?.error || ''));
+
+  // downloading：一定有速率
+  {
+    const evts = byStage.get('downloading') || [];
+    const withRate = evts.filter((e) => typeof e.rate === 'string' && e.rate !== '-');
+    check('downloading 上报了速率', withRate.length > 0, `${withRate.length}/${evts.length} 次`);
+    check('downloading 速率形如「数量/单位s」',
+      withRate.every((e) => /\/s$/.test(e.rate)),
+      withRate.map((e) => e.rate).slice(0, 3).join(' | '));
+    if (withRate.length) {
+      console.log(`   downloading 速率样例: ${withRate[Math.floor(withRate.length / 2)].rate}`);
+    }
+    // 有剩余可算时应给 eta
+    const withEta = evts.filter((e) => typeof e.eta === 'string' && e.eta);
+    check('downloading 上报了剩余时间', withEta.length > 0, `${withEta.length} 次`);
+    // 收尾（100%）那条不得再带速率
+    const last = evts[evts.length - 1];
+    check('downloading 收尾不再报速率',
+      !last.rate || last.rate === '-', JSON.stringify(last.rate));
+  }
+
+  // 三个本地阶段：速率必须存在，但量纲按阶段区分
+  for (const stage of ['merging', 'extracting', 'mirroring']) {
+    const evts = byStage.get(stage) || [];
+    const withRate = evts.filter((e) => typeof e.rate === 'string' && e.rate !== '-');
+    check(`${stage} 上报了速率`, withRate.length > 0, `${withRate.length}/${evts.length} 次`);
+    if (stage === 'mirroring') {
+      check('mirroring 速率单位是个/s（删除是元数据操作）',
+        withRate.every((e) => /个\/s$/.test(e.rate)),
+        withRate.map((e) => e.rate).slice(0, 3).join(' | '));
+    } else {
+      check(`${stage} 速率单位是字节/s`,
+        withRate.every((e) => /\/s$/.test(e.rate) && !/个\/s$/.test(e.rate)),
+        withRate.map((e) => e.rate).slice(0, 3).join(' | '));
+    }
+    const last = evts[evts.length - 1];
+    check(`${stage} 收尾不再报速率`, !last || !last.rate, JSON.stringify(last?.rate));
+  }
+}
+
 // ── 5. 前端阶段顺序必须列全（否则有进度也不画） ────────────────
 {
   const CLIENT = fs.readFileSync(path.join(WORKSPACE_ROOT, 'client', 'client.js'), 'utf8');
