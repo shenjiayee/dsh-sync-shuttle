@@ -799,6 +799,10 @@ window.__ModuleLoader__.load({
       // 日志倒序展示（最新的在上），更符合"看进度"的直觉
       const logs = (job.log || []).slice().reverse();
 
+      // 当前正在处理的文件（只有打包阶段会上报）。
+      // 从当前阶段的信息里取，没有就空字符串 —— 其余阶段不显示这一行。
+      const currentFile = job.stages?.[job.stage]?.currentFile || '';
+
       return h(
         'div',
         { style: S.card },
@@ -821,6 +825,30 @@ window.__ModuleLoader__.load({
 
         // 当前状态一行（进度在跑时这行会不断刷新）
         h('div', { style: { ...color, marginTop: '8px' } }, job.message),
+
+        // 「正在处理」单独一行，等宽字体 + 单行省略。
+        // 不并进上面的 message：文件名长短不一，混在状态句子里会把整行撑歪、
+        // 也会让原本稳定的文案每次刷新都跳动。
+        isRunning && currentFile
+          ? h(
+              'div',
+              {
+                style: {
+                  ...S.note,
+                  marginTop: '4px',
+                  fontFamily: 'ui-monospace, Consolas, monospace',
+                  fontSize: '11px',
+                  whiteSpace: 'nowrap',
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  direction: 'rtl',   // 长路径省略开头而不是结尾（保留文件名）
+                  textAlign: 'left',
+                },
+                title: currentFile,
+              },
+              currentFile,
+            )
+          : null,
 
         // ── 分阶段进度条 ────────────────────────────────────────────
         // 一次上传会依次经历 打包 → 校验和 → 写入 → 回读校验，
@@ -852,6 +880,11 @@ window.__ModuleLoader__.load({
               bits.push(`${fmtBytes(info.doneBytes)} / ${fmtBytes(info.totalBytes)}`);
             }
             bits.push(`${pct}%`);
+            // 速率与剩余时间：只在进行中的阶段显示，且仅在拿到值时才加。
+            // 这两个数字让用户能判断「还在动」还是「真卡住了」，
+            // 对打包这种动辄几分钟的阶段尤其重要。
+            if (isCurrent && info.rate && info.rate !== '-') bits.push(info.rate);
+            if (isCurrent && info.eta) bits.push(`剩 ${info.eta}`);
             rows.push(
               h(
                 'div',

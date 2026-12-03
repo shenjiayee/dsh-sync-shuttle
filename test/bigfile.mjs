@@ -243,7 +243,17 @@ const GiB = 1024 ** 3;
     'createArchive 不再用 readFileSync 读源文件',
     !/new Uint8ArrayReader\(fs\.readFileSync\(f\.abs\)\)/.test(src),
   );
-  check('使用了 Readable.toWeb 流式包装', /Readable\.toWeb\(fs\.createReadStream/.test(src));
+  // 断言意图：源文件必须走「createReadStream → Readable.toWeb」的流式路径，
+  // 不能整文件读进内存（>2 GiB 会抛）。不限定两个调用是否写在同一行 ——
+  // 它们现在被拆开是因为中间要插入一个统计已读字节的 TransformStream。
+  check(
+    '使用了 Readable.toWeb 流式包装',
+    /fs\.createReadStream\(/.test(src) && /Readable\.toWeb\(/.test(src),
+  );
+  check(
+    '流式路径上没有 readFileSync 兜底',
+    !/readFileSync\([^)]*f\.abs/.test(src),
+  );
 }
 
 fs.rmSync(root, { recursive: true, force: true });
