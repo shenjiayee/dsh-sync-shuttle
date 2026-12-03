@@ -192,7 +192,7 @@ console.log('=== lib 里不得直接写 stdout（必须走 logger）===');
 {
   // 直接 console.log 会绕过 logger 的脱敏与分级，在宿主里污染输出，
   // 而且按日期切分/大小上限的日志文件也不会收录它。
-  // 打包耗时画像已通过 reporter 上报，不需要额外打印。
+  // 需要让用户看到的信息一律走 reporter（任务日志）或 logger。
   for (const rel of listLib()) {
     const src = readLib(rel);
     const hits = [...src.matchAll(/^\s*console\.(log|info|debug|warn|error)\s*\(/gm)];
