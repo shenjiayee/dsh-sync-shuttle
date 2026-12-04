@@ -141,8 +141,11 @@ console.log('\n=== 颜色区分 ===');
 // ── 7. 阶段顺序
 console.log('\n=== 阶段顺序 ===');
 check(
-  '上传顺序 packing→hashing→uploading→verifying',
-  /UPLOAD_STAGE_ORDER\s*=\s*\[\s*'packing'\s*,\s*'hashing'\s*,\s*'uploading'\s*,\s*'verifying'\s*\]/.test(
+  '上传顺序 packing→verify-archive→hashing→uploading→verifying',
+  // verify-archive 是打包之后「把归档完整读一遍 + 逐条目重算 CRC32」那一步，
+  // 实测约等于打包耗时的 1/3。它必须在本列表里，否则那段耗时不会画进度条，
+  // 用户看到的就是「打包 100% 之后静止好几秒」（这是真实反馈过的缺陷）。
+  /UPLOAD_STAGE_ORDER\s*=\s*\[\s*'packing'\s*,\s*'verify-archive'\s*,\s*'hashing'\s*,\s*'uploading'\s*,\s*'verifying'\s*\]/.test(
     CLIENT,
   ),
 );
