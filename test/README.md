@@ -1,6 +1,6 @@
 # 测试说明
 
-离线 **768 项**检查（22 套），以及需要真实凭据的联网套件。分三类：
+离线 **804 项**检查（24 套），以及需要真实凭据的联网套件（3 套 86 项）。分三类：
 
 - **离线**：不需要任何凭据，`node test/xxx.mjs` 直接跑
 - **联网·邮箱**：需要 QQ 邮箱授权码（`test/e2e-online.mjs`、`test/e2e-version.mjs`）
@@ -118,14 +118,15 @@ folderPrefix='MyTest'    → MyTest-Sync-Shuttle / ...   （尾部连字符自�
 ```powershell
 cd <仓库根目录>
 
-# 离线：不需要任何凭据（22 套，768 项）
+# 离线：不需要任何凭据（24 套，804 项）
 $env:SS_PLUGIN_ROOT='<仓库根目录的绝对路径，如 E:\IdeaProjects\dsh-sync-shuttle>'
 node --preserve-symlinks --preserve-symlinks-main test\smoke-local.mjs            # 65
 node --preserve-symlinks --preserve-symlinks-main test\folder-safety.mjs          # 36
 node --preserve-symlinks --preserve-symlinks-main test\capacity.mjs               # 18
-node --preserve-symlinks --preserve-symlinks-main test\adapters.mjs               # 52
-node --preserve-symlinks --preserve-symlinks-main test\config-backup.mjs          # 18
-node --preserve-symlinks --preserve-symlinks-main test\e2e-archive.mjs            # 58
+node --preserve-symlinks --preserve-symlinks-main test\capacity-guard.mjs         # 17
+node --preserve-symlinks --preserve-symlinks-main test\adapters.mjs               # 55
+node --preserve-symlinks --preserve-symlinks-main test\config-backup.mjs          # 21
+node --preserve-symlinks --preserve-symlinks-main test\e2e-archive.mjs            # 64
 node --preserve-symlinks --preserve-symlinks-main test\download-concurrency.mjs   # 19
 node --preserve-symlinks --preserve-symlinks-main test\load-smoke.mjs             # 19
 node --preserve-symlinks --preserve-symlinks-main test\rpc-smoke.mjs              # 53
@@ -142,7 +143,7 @@ node --preserve-symlinks --preserve-symlinks-main test\bigfile.mjs              
 node --preserve-symlinks --preserve-symlinks-main test\reconnect.mjs              # 22
 node --preserve-symlinks --preserve-symlinks-main test\archive-level.mjs          # 23
 node --preserve-symlinks --preserve-symlinks-main test\volume-gap.mjs             # 12
-node --preserve-symlinks --preserve-symlinks-main test\bindings.mjs              # 29
+node --preserve-symlinks --preserve-symlinks-main test\bindings.mjs               # 29
 
 # 联网·邮箱：需要授权码（自动跑在 Testing-* 测试文件夹）
 node --preserve-symlinks --preserve-symlinks-main test\e2e-online.mjs            # 21
@@ -154,7 +155,7 @@ node --preserve-symlinks --preserve-symlinks-main test\baidupan-e2e.mjs         
 
 > 归档为内置纯 JS ZIP 实现，**不需要安装 7-Zip**，所以离线测试也能直接跑。
 > **`SS_PLUGIN_ROOT` 必须显式设置**（见上一节）：默认值指向 profile 下的 Junction，
-> 那个 Junction 一旦不存在或不指向当前工作区，22 套里有 9 套会直接崩在加载阶段。
+> 那个 Junction 一旦不存在或不指向当前工作区，24 套里有 9 套会直接崩在加载阶段。
 
 ## 各套测什么
 
@@ -163,8 +164,9 @@ node --preserve-symlinks --preserve-symlinks-main test\baidupan-e2e.mjs         
 | `smoke-local.mjs` | 65 | 项目名编码往返（中文/竖线/斜杠/空格/emoji/全角）、纯 ASCII 断言、清单正文解析、版本聚合与最新版判定、凭据脱敏、日志脱敏、原子写、路径校验 |
 | `folder-safety.mjs` | 36 | **测试文件夹安全**：13 种非法前缀全部被拒（空串/空白/制表符/换行/只有连字符/非 ASCII/路径符/内部空格/误填生产名）、4 种合法前缀正确生成三文件夹、未设置时用默认、`assertNotProduction` 独立把关（含「去掉首尾空白后等于生产名」） |
 | `capacity.mjs` | 18 | **容量看护**：默认基线 12 GiB（非邮箱上限 16 GiB，刻意留 4 GiB 余量）、`cordis.patch.yml` 与代码默认一致、超限时拒绝上传、边界判定、提示是「已用 11 GB / 上限 12 GB」这种人话 |
-| `adapters.mjs` | 52 | 存储 adapter 契约（缺方法在构造期报错、`maxObjectBytes` 可为 null、`volumeGapMs` 是可选属性且允许为 0）、qqmail 分卷常量符合实测依据、`meta` 校验（大写/短一位的哈希必须被拒）、租约状态机（陈锁判定用服务器时间、拿不到时间不许判陈、锁易主不删、空锁等满心跳） |
-| `config-backup.mjs` | 18 | 配置备份走 adapter：backup 回读校验 sha256、同机只留最新一份、list/restoreMine 语义、非 JSON 备份被拒绝、无备份时返回 null |
+| `capacity-guard.mjs` | 17 | **容量校验口径按后端取**：adapter 声明 `capacityGuard` 时不再用手填基线（12 GiB 拦不住 5 TB 账号）；**网盘整账号被无关文件占满仍放行**（别人的文件不该拦我们）；本插件自身占满则拒绝且错误信息带后端标签；guard 抛错 / 返回 `total=0` 时回落基线、不误拦也不静默放行；真实百度 adapter 的 `capacityGuard` 用 `/api/quota` 的 `total` + 本插件 `used`，而展示用 `capacity()` 仍是整账号口径 |
+| `adapters.mjs` | 55 | 存储 adapter 契约（缺方法在构造期报错、`maxObjectBytes` 可为 null、`volumeGapMs` 是可选属性且允许为 0）、qqmail 分卷常量符合实测依据、`meta` 校验（大写/短一位的哈希必须被拒）、租约状态机（陈锁判定用服务器时间、拿不到时间不许判陈、锁易主不删、空锁等满心跳） |
+| `config-backup.mjs` | 21 | 配置备份走 adapter：backup 回读校验 sha256、同机只留最新一份、list/restoreMine 语义、非 JSON 备份被拒绝、无备份时返回 null |
 | `e2e-archive.mjs` | 64 | ZIP 打包 → 切片 → CRC32 自检 → 列表 → 拼回 → 解包 → 逐文件哈希；中文路径、空文件、深层目录；数据区损坏与截断检测；路径穿越拒绝；空目录拒绝 |
 | `download-concurrency.mjs` | 19 | **下载卷级并发**：声明 `downloadConcurrency=3` 时真并发（在途 get 峰值 = 3）、未声明时严格串行（峰值 = 1）、并发下哈希不符仍中止且不触碰目标目录、续传零次 get、乱序完成但合并顺序正确（逐文件内容比对） |
 | `load-smoke.mjs` | 19 | `apply()` 不抛错、注册 `/sync-shuttle` 前缀路由、重复 apply 单例兜底、`dispose()` 干净、目录结构 |
@@ -183,6 +185,11 @@ node --preserve-symlinks --preserve-symlinks-main test\baidupan-e2e.mjs         
 | `archive-level.mjs` | 23 | `archiveLevel` 配置项（默认 1）：级别透传到打包、按内容抽样决定是否压缩、非法值回落 |
 | `volume-gap.mjs` | 12 | **卷间间隔归 adapter**：未声明 `volumeGapMs` 时回落配置项（qqmail 行为不变）、声明 `0` 时多卷上传零等待、声明自定义值时以 adapter 而非配置项为准；**容量看护**不因 usedBytes 缺失而静默失效（真实 `runUpload` + 内存假 adapter 端到端） |
 | `bindings.mjs` | 29 | **本机绑定表自愈**：本机文件合法时绝不联网、损坏文件先改名 `.bak-*` 留档、远端恢复失败后可重试（不会永久放弃）、备份失败不回滚本地、项目名严格相等不做归一化 |
+
+以下三套**需要真实凭据**（联网，共 86 项），不属于离线回归：
+
+| 脚本 | 项数 | 内容 |
+| --- | --- | --- |
 | `e2e-online.mjs` | 21 | 抢锁 → 另一机抢锁被挡 → 上传 → 回读校验（校验 C）→ 释放锁 → 新连接看清单 → 下载镜像 → 逐文件哈希 → 空文件保留 → 多余文件被删 |
 | `e2e-version.mjs` | 14 | 归档内容逐文件一致、keepPrev 1/2 版切换、历史版回滚、不支持加密时的明确拒绝（`ENCRYPTED_UNSUPPORTED`）、清理旧版本 |
 | `baidupan-e2e.mjs` | 51 | **真 token 跑完整 adapter 链路**：放在 `/apps/{应用名}/Testing-*` 下，与生产物理隔离 |

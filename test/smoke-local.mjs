@@ -92,7 +92,10 @@ check('清单解析字节', parsed.volumes[1].bytes === 200);
 // 这一行会进远端邮件正文——那是唯一事实来源，写错了会长期留存并与实际不符。
 check('清单 compression 默认值是 zip deflate（不是 7z 遗留值）',
   parsed.fields.compression === 'zip deflate', String(parsed.fields.compression));
-check('清单不含 7z 字样', !/7z/i.test(body), body.slice(0, 200));
+// 注意：不能用 /7z/i 判——它是大小写不敏感的，而 versionId（SS-XXXXXX，字母表含
+// 「7」和「Z」）随机到 7Z 时会命中，导致约 0.5% 的运行偶发失败（实测踩过）。
+// 这里要防的是「7z 时代的遗留字样」，那就精确匹配 7z 的几种真实写法。
+check('清单不含 7z 字样', !/(^|[^0-9A-Za-z])7z([^0-9A-Za-z]|$)/.test(body), body.slice(0, 200));
 
 // 调用方显式传值时必须以传入为准（不能被默认值盖掉）
 const bodyExplicit = env.buildManifestBody({
