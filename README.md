@@ -489,7 +489,9 @@ git rev-parse HEAD
 
 ## 实测记录
 
-### 套件总览（最近一次全量：离线 804 项全绿）
+### 套件总览（最近一次全量：离线 25 套 896 项全绿）
+
+离线套件不碰网络，`SS_PLUGIN_ROOT` 指到工作区即可全跑：
 
 | 测试 | 项数 | 内容 |
 | --- | --- | --- |
@@ -504,14 +506,21 @@ git rev-parse HEAD
 | RPC 线协议 | 53 | 请求/响应信封、rpcId 回显、405/415/400 拒绝、未知端点 404、配置恢复回归 |
 | 容量口径 | 21 | 按后端区分 `exact` 与文案、`projects.list` 字段、`configured` 按后端判断、取不到时回落基线 |
 | 分阶段进度 | 29 | 打包/校验和/写入/回读校验四条进度条各自的 percent 不互相覆盖 |
+| 卷内进度 | 39 | adapter 的 `put()` 可选 `onProgress`：单卷上传期间的块级进度、界面不再长时间静止 |
+| 下载进度 | 75 | merging / extracting / mirroring 三个长阶段的 percent 与速率，不再只有一行静止文字 |
+| 下载并发 | 19 | adapter 声明 `downloadConcurrency=3` 时真的开 3 路，且并发不放宽任何校验 |
+| 卷间间隔 | 12 | `volumeGapMs` 归 adapter 所有：百度后端返回 0，不再每卷白等 600 ms |
 | 任务日志 | 17 | 进度类消息同阶段只保留最后一条、重复文案合并计数、日志上限 200 行 |
 | 静态引用 | 33 | 引用未声明的标识符（`static-refs`，抓过 `session` 被删但传参没删的真实 bug） |
 | 后端切换 | 33 | 运行期覆盖优先级（override > patch > default）、落盘与重启后仍记得、白名单键 |
+| 本机绑定 | 29 | `projects.json` 读写与自愈：损坏改名保留、缺文件从远端备份恢复、串行化写入 |
+| 压缩级别 | 23 | `archiveLevel` 默认 1、`clampLevel` 收敛 0–9、level 0 与 9 的 method/体积差异 |
+| ZIP 离线链路 | 58 | 打包 → 切片 → CRC32 自检 → 列表 → 拼回 → 解包 → 逐文件哈希；空目录保活、store/deflate 按内容分派、损坏与截断检测 |
+| 大文件流式 | 24 | 3.4 GB 文件不再触发 `File size is greater than 2 GiB` |
 | 百度 AppKey | 27 | 保存/读取 AppKey+SecretKey、合并而非覆盖、不清掉已有 token |
 | 百度 Adapter 契约 | 113 | 全程离线（假 fetch 模拟百度 API）：契约形状、单步 vs 四步上传、block_list、filemetas 分批、sidecar、删除批次、锁原语 |
 | 百度 OAuth | 32 | 设备码申请、轮询三种状态（pending/success/expired）、过期与错误分支 |
 | 百度令牌有效期 | 23 | `expiresAt` 基于**服务器 Date 头**计算、`expire_in` 是剩余秒数、24h 保护不挡临期刷新 |
-| 大文件流式 | 23 | 3.4 GB 文件不再触发 `File size is greater than 2 GiB` |
 | 断线重连 | 22 | `client.usable=false` 后自动重建会话，业务错误不重试 |
 | 压缩级别 | 23 | `archiveLevel` 默认 1、clamp 边界（99/-3/4.6/'abc'）、level 0 产出 store 条目、不传等同传 1 |
 | 本机绑定 | 29 | 绑定表损坏时改名保留而非删除、本机合法就绝不联网、远端恢复、原子写 |
@@ -519,6 +528,8 @@ git rev-parse HEAD
 | 下载并发 | 19 | 声明 `downloadConcurrency=3` 时真并发、未声明时严格串行、并发下哈希不符仍中止、续传零次 get |
 
 联网套件（需真实凭据，3 套 86 项）：
+
+需要真实凭据的联网套件（**不在上面 896 项里**，共 3 套 86 项）：
 
 | 测试 | 项数 | 内容 |
 | --- | --- | --- |
@@ -529,7 +540,7 @@ git rev-parse HEAD
 > 联网测试全部跑在带前缀的独立文件夹里（qqmail 是 `Testing-Sync-Shuttle*`，
 > 百度是 `/apps/{应用名}/Testing-data|config|lock`），与生产物理隔离，
 > 测试崩溃的残留不会污染生产数据。
-> 早期版本的「294 项」记录是加入百度后端之前的口径。
+> 历史口径：加入百度后端之前是「294 项」，0.1.0 阶段一度记为「610 项」。
 
 ### 实现时必须守住的几条
 

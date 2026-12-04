@@ -43,7 +43,7 @@ const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ss-volume-conc-'));
  */
 async function buildVersion(volumeBytes, totalBytes) {
   const srcDir = fs.mkdtempSync(path.join(tmpRoot, 'src-'));
-  // 拆成两个文件，避免单文件过大影响打包画像
+  // 拆成两个文件，让归档跨文件边界，更接近真实的多文件打包
   const half = Math.floor(totalBytes / 2);
   fs.writeFileSync(path.join(srcDir, 'a.bin'), crypto.randomBytes(half));
   fs.writeFileSync(path.join(srcDir, 'b.bin'), crypto.randomBytes(totalBytes - half));

@@ -96,6 +96,15 @@ check('清单 compression 默认值是 zip deflate（不是 7z 遗留值）',
 // 「7」和「Z」）随机到 7Z 时会命中，导致约 0.5% 的运行偶发失败（实测踩过）。
 // 这里要防的是「7z 时代的遗留字样」，那就精确匹配 7z 的几种真实写法。
 check('清单不含 7z 字样', !/(^|[^0-9A-Za-z])7z([^0-9A-Za-z]|$)/.test(body), body.slice(0, 200));
+// ⚠️ 不能用 /7z/i 直接扫正文：created 是 ISO 时间戳，
+// 毫秒末位恰好是 7 且带 UTC 的 Z 时会拼出 "...247Z"，被 /7z/i 当成分卷后缀命中，
+// 约 10% 概率误报（实测 15 次跑挂 2 次）。只查机器解析用的那几个字段。
+const machineFields = [
+  parsed.fields.compression,
+  parsed.fields.encrypted,
+  parsed.fields.volumes,
+].join(' ');
+check('清单机器字段不含 7z 字样', !/7z/i.test(machineFields), machineFields);
 
 // 调用方显式传值时必须以传入为准（不能被默认值盖掉）
 const bodyExplicit = env.buildManifestBody({
