@@ -1,6 +1,6 @@
 # 测试说明
 
-离线 **896 项**检查（25 套），以及需要真实凭据的联网套件（3 套 86 项）。分三类：
+离线 **943 项**检查（27 套），以及需要真实凭据的联网套件（3 套 86 项）。分三类：
 
 - **离线**：不需要任何凭据，`node test/xxx.mjs` 直接跑
 - **联网·邮箱**：需要 QQ 邮箱授权码（`test/e2e-online.mjs`、`test/e2e-version.mjs`）
@@ -118,7 +118,7 @@ folderPrefix='MyTest'    → MyTest-Sync-Shuttle / ...   （尾部连字符自�
 ```powershell
 cd <仓库根目录>
 
-# 离线：不需要任何凭据（25 套，896 项）
+# 离线：不需要任何凭据（27 套，943 项）
 $env:SS_PLUGIN_ROOT='<仓库根目录的绝对路径，如 E:\IdeaProjects\dsh-sync-shuttle>'
 node --preserve-symlinks --preserve-symlinks-main test\smoke-local.mjs            # 65
 node --preserve-symlinks --preserve-symlinks-main test\folder-safety.mjs          # 36
@@ -126,7 +126,7 @@ node --preserve-symlinks --preserve-symlinks-main test\capacity.mjs             
 node --preserve-symlinks --preserve-symlinks-main test\capacity-guard.mjs         # 17
 node --preserve-symlinks --preserve-symlinks-main test\adapters.mjs               # 55
 node --preserve-symlinks --preserve-symlinks-main test\config-backup.mjs          # 21
-node --preserve-symlinks --preserve-symlinks-main test\e2e-archive.mjs            # 64
+node --preserve-symlinks --preserve-symlinks-main test\e2e-archive.mjs         # 58
 node --preserve-symlinks --preserve-symlinks-main test\download-concurrency.mjs   # 19
 node --preserve-symlinks --preserve-symlinks-main test\download-progress.mjs      # 75
 node --preserve-symlinks --preserve-symlinks-main test\volume-progress.mjs        # 39
@@ -134,6 +134,7 @@ node --preserve-symlinks --preserve-symlinks-main test\load-smoke.mjs           
 node --preserve-symlinks --preserve-symlinks-main test\rpc-smoke.mjs              # 53
 node --preserve-symlinks --preserve-symlinks-main test\capacity-backend.mjs       # 21
 node --preserve-symlinks --preserve-symlinks-main test\stage-progress.mjs         # 29
+node --preserve-symlinks --preserve-symlinks-main test\packing-progress-units.mjs # 29
 node --preserve-symlinks --preserve-symlinks-main test\joblog.mjs                 # 17
 node --preserve-symlinks --preserve-symlinks-main test\static-refs.mjs            # 33
 node --preserve-symlinks --preserve-symlinks-main test\storage-switch.mjs         # 33
@@ -157,24 +158,25 @@ node --preserve-symlinks --preserve-symlinks-main test\baidupan-e2e.mjs         
 
 > 归档为内置纯 JS ZIP 实现，**不需要安装 7-Zip**，所以离线测试也能直接跑。
 > **`SS_PLUGIN_ROOT` 必须显式设置**（见上一节）：默认值指向 profile 下的 Junction，
-> 那个 Junction 一旦不存在或不指向当前工作区，25 套里有 9 套会直接崩在加载阶段。
+> 那个 Junction 一旦不存在或不指向当前工作区，27 套里有 9 套会直接崩在加载阶段。
 
 ## 各套测什么
 
 | 脚本 | 项数 | 内容 |
 | --- | --- | --- |
-| `smoke-local.mjs` | 65 | 项目名编码往返（中文/竖线/斜杠/空格/emoji/全角）、纯 ASCII 断言、清单正文解析、版本聚合与最新版判定、凭据脱敏、日志脱敏、原子写、路径校验 |
+| `smoke-local.mjs` | 66 | 项目名编码往返（中文/竖线/斜杠/空格/emoji/全角）、纯 ASCII 断言、清单正文解析、版本聚合与最新版判定、凭据脱敏、日志脱敏、原子写、路径校验 |
 | `folder-safety.mjs` | 36 | **测试文件夹安全**：13 种非法前缀全部被拒（空串/空白/制表符/换行/只有连字符/非 ASCII/路径符/内部空格/误填生产名）、4 种合法前缀正确生成三文件夹、未设置时用默认、`assertNotProduction` 独立把关（含「去掉首尾空白后等于生产名」） |
 | `capacity.mjs` | 18 | **容量看护**：默认基线 12 GiB（非邮箱上限 16 GiB，刻意留 4 GiB 余量）、`cordis.patch.yml` 与代码默认一致、超限时拒绝上传、边界判定、提示是「已用 11 GB / 上限 12 GB」这种人话 |
 | `capacity-guard.mjs` | 17 | **容量校验口径按后端取**：adapter 声明 `capacityGuard` 时不再用手填基线（12 GiB 拦不住 5 TB 账号）；**网盘整账号被无关文件占满仍放行**（别人的文件不该拦我们）；本插件自身占满则拒绝且错误信息带后端标签；guard 抛错 / 返回 `total=0` 时回落基线、不误拦也不静默放行；真实百度 adapter 的 `capacityGuard` 用 `/api/quota` 的 `total` + 本插件 `used`，而展示用 `capacity()` 仍是整账号口径 |
 | `adapters.mjs` | 55 | 存储 adapter 契约（缺方法在构造期报错、`maxObjectBytes` 可为 null、`volumeGapMs` 是可选属性且允许为 0）、qqmail 分卷常量符合实测依据、`meta` 校验（大写/短一位的哈希必须被拒）、租约状态机（陈锁判定用服务器时间、拿不到时间不许判陈、锁易主不删、空锁等满心跳） |
 | `config-backup.mjs` | 21 | 配置备份走 adapter：backup 回读校验 sha256、同机只留最新一份、list/restoreMine 语义、非 JSON 备份被拒绝、无备份时返回 null |
-| `e2e-archive.mjs` | 64 | ZIP 打包 → 切片 → CRC32 自检 → 列表 → 拼回 → 解包 → 逐文件哈希；中文路径、空文件、深层目录；数据区损坏与截断检测；路径穿越拒绝；空目录拒绝 |
+| `e2e-archive.mjs` | 58 | ZIP 打包 → 切片 → CRC32 自检 → 列表 → 拼回 → 解包 → 逐文件哈希；中文路径、空文件、深层目录；数据区损坏与截断检测；路径穿越拒绝；空目录拒绝 |
 | `download-concurrency.mjs` | 19 | **下载卷级并发**：声明 `downloadConcurrency=3` 时真并发（在途 get 峰值 = 3）、未声明时严格串行（峰值 = 1）、并发下哈希不符仍中止且不触碰目标目录、续传零次 get、乱序完成但合并顺序正确（逐文件内容比对） |
 | `load-smoke.mjs` | 19 | `apply()` 不抛错、注册 `/sync-shuttle` 前缀路由、重复 apply 单例兜底、`dispose()` 干净、目录结构 |
 | `rpc-smoke.mjs` | 53 | 请求/响应信封、`rpcId` 回显、405/415/400 拒绝、未知端点 404、`settings.get` 不含 token、真实 `connection.test`、配置恢复与下载确认的回归用例 |
 | `capacity-backend.mjs` | 21 | 容量按后端区分（qqmail `exact:false` 手填 vs baidupan `/api/quota` `exact:true`）、`projects.list` 的容量字段、`configured` 按后端判断、取不到容量时回落基线而不是抛错 |
 | `stage-progress.mjs` | 29 | 四条进度条（打包 / 校验和 / 写入 / 回读校验）各自的 percent 不互相覆盖、阶段顺序、`stages` 对象形状 |
+| `packing-progress-units.mjs` | 29 | **打包进度的单位与空档**：`index/total` 按阶段取单位（打包=文件数、其余=卷数），界面不再把 37739 个文件显示成「37739 卷」；打包与「校验和」之间那段 `testArchive` 全量校验（实测约打包耗时的 1/3）现在有独立阶段 `verify-archive`，首回调在 0ms 发出、全程持续上报 |
 | `volume-progress.mjs` | 39 | **卷内进度**：adapter 的 `put()` 可选 `onProgress` 回调，单卷上传期间按块上报，界面不再长时间静止；未声明回调时行为不变 |
 | `download-progress.mjs` | 75 | **下载合并/解包/镜像三阶段进度**：merging / extracting / mirroring 各自的 percent 与速率（不再是只有一行静止文字）、阶段顺序、字节总数自洽 |
 | `joblog.mjs` | 17 | 进度类消息同阶段只保留最后一条并原地更新、重复文案合并计数、日志上限 200 行、里程碑消息不被吞 |

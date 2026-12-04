@@ -762,6 +762,7 @@ window.__ModuleLoader__.load({
     const STAGE_META = {
       precheck: { icon: '🔍', label: '检查', color: 'var(--dsw-alias-label-tertiary, #86909c)' },
       packing: { icon: '📦', label: '打包', color: 'var(--dsw-alias-brand-primary, #165dff)' },
+      'verify-archive': { icon: '🔎', label: '校验归档', color: '#0891b2' },
       hashing: { icon: '#️⃣', label: '校验和', color: '#8b5cf6' },
       uploading: { icon: '⬆️', label: '写入', color: 'var(--dsw-alias-state-success-primary, #00b42a)' },
       downloading: { icon: '⬇️', label: '下载', color: 'var(--dsw-alias-brand-primary, #165dff)' },
@@ -777,8 +778,30 @@ window.__ModuleLoader__.load({
       failed: { icon: '❌', label: '失败', color: 'var(--dsw-alias-state-error-primary, #f53f3f)' },
     };
 
-    /** 一次上传会依次经过的阶段，用于按顺序画多条进度条。 */
-    const UPLOAD_STAGE_ORDER = ['packing', 'hashing', 'uploading', 'verifying'];
+    /**
+     * 每个阶段的 index/total 计量单位。
+     *
+     * 同一组 index/total 字段在不同阶段含义不同，必须按阶段解释：
+     *   packing → 文件数；hashing / uploading / verifying / downloading → 卷数。
+     * 没有列出的阶段（merging / extracting / mirroring / planning）不报 index，
+     * 界面只显示字节进度。
+     */
+    const STAGE_UNIT = {
+      packing: '文件',
+      hashing: '卷',
+      uploading: '卷',
+      verifying: '卷',
+      downloading: '卷',
+    };
+
+    /**
+     * 一次上传会依次经过的阶段，用于按顺序画多条进度条。
+     *
+     * ⚠️ verify-archive 不能漏：它是打包之后把归档完整读一遍 + 逐个条目
+     *    重算 CRC32 的那一步（约等于打包耗时的 1/3）。早先没有这个阶段，
+     *    界面上就是「打包 100% 之后静止好几秒」，用户以为卡住了。
+     */
+    const UPLOAD_STAGE_ORDER = ['packing', 'verify-archive', 'hashing', 'uploading', 'verifying'];
     /**
      * 下载经历的阶段，按实际执行顺序。
      *
@@ -889,10 +912,18 @@ window.__ModuleLoader__.load({
               : isDoneSoFar
                 ? 'var(--dsw-alias-state-success-primary, #00b42a)'
                 : sm.color;
-            // 副标题：卷进度或字节进度，有哪个显示哪个
+            // 副标题：数量进度或字节进度，有哪个显示哪个。
+            //
+            // ⚠️ 单位必须按阶段取。index/total 在不同阶段含意不同：
+            //    packing     → 文件数（37739 个文件）
+            //    hashing/uploading/verifying → 卷数（5 卷）
+            //    downloading → 卷数
+            //    其它（merging/extracting/mirroring）→ 不报 index，走字节口径
+            // 早先一律写成「卷」，于是打包阶段会显示「1234/37739 卷」，
+            // 把一个 5 卷的包说成三万七千卷。
             const bits = [];
             if (typeof info.index === 'number' && typeof info.total === 'number' && info.total > 0) {
-              bits.push(`${info.index}/${info.total} 卷`);
+              bits.push(`${info.index}/${info.total} ${STAGE_UNIT[key] || '项'}`);
             }
             if (typeof info.doneBytes === 'number' && typeof info.totalBytes === 'number' && info.totalBytes > 0) {
               bits.push(`${fmtBytes(info.doneBytes)} / ${fmtBytes(info.totalBytes)}`);
