@@ -123,9 +123,10 @@ $env:SS_PLUGIN_ROOT='<仓库根目录的绝对路径，如 E:\IdeaProjects\dsh-s
 node --preserve-symlinks --preserve-symlinks-main test\smoke-local.mjs            # 65
 node --preserve-symlinks --preserve-symlinks-main test\folder-safety.mjs          # 36
 node --preserve-symlinks --preserve-symlinks-main test\capacity.mjs               # 18
+node --preserve-symlinks --preserve-symlinks-main test\capacity-guard.mjs         # 17
 node --preserve-symlinks --preserve-symlinks-main test\adapters.mjs               # 55
 node --preserve-symlinks --preserve-symlinks-main test\config-backup.mjs          # 21
-node --preserve-symlinks --preserve-symlinks-main test\e2e-archive.mjs            # 58
+node --preserve-symlinks --preserve-symlinks-main test\e2e-archive.mjs            # 64
 node --preserve-symlinks --preserve-symlinks-main test\download-concurrency.mjs   # 19
 node --preserve-symlinks --preserve-symlinks-main test\download-progress.mjs      # 75
 node --preserve-symlinks --preserve-symlinks-main test\volume-progress.mjs        # 39
@@ -165,9 +166,10 @@ node --preserve-symlinks --preserve-symlinks-main test\baidupan-e2e.mjs         
 | `smoke-local.mjs` | 65 | 项目名编码往返（中文/竖线/斜杠/空格/emoji/全角）、纯 ASCII 断言、清单正文解析、版本聚合与最新版判定、凭据脱敏、日志脱敏、原子写、路径校验 |
 | `folder-safety.mjs` | 36 | **测试文件夹安全**：13 种非法前缀全部被拒（空串/空白/制表符/换行/只有连字符/非 ASCII/路径符/内部空格/误填生产名）、4 种合法前缀正确生成三文件夹、未设置时用默认、`assertNotProduction` 独立把关（含「去掉首尾空白后等于生产名」） |
 | `capacity.mjs` | 18 | **容量看护**：默认基线 12 GiB（非邮箱上限 16 GiB，刻意留 4 GiB 余量）、`cordis.patch.yml` 与代码默认一致、超限时拒绝上传、边界判定、提示是「已用 11 GB / 上限 12 GB」这种人话 |
+| `capacity-guard.mjs` | 17 | **容量校验口径按后端取**：adapter 声明 `capacityGuard` 时不再用手填基线（12 GiB 拦不住 5 TB 账号）；**网盘整账号被无关文件占满仍放行**（别人的文件不该拦我们）；本插件自身占满则拒绝且错误信息带后端标签；guard 抛错 / 返回 `total=0` 时回落基线、不误拦也不静默放行；真实百度 adapter 的 `capacityGuard` 用 `/api/quota` 的 `total` + 本插件 `used`，而展示用 `capacity()` 仍是整账号口径 |
 | `adapters.mjs` | 55 | 存储 adapter 契约（缺方法在构造期报错、`maxObjectBytes` 可为 null、`volumeGapMs` 是可选属性且允许为 0）、qqmail 分卷常量符合实测依据、`meta` 校验（大写/短一位的哈希必须被拒）、租约状态机（陈锁判定用服务器时间、拿不到时间不许判陈、锁易主不删、空锁等满心跳） |
 | `config-backup.mjs` | 21 | 配置备份走 adapter：backup 回读校验 sha256、同机只留最新一份、list/restoreMine 语义、非 JSON 备份被拒绝、无备份时返回 null |
-| `e2e-archive.mjs` | 58 | ZIP 打包 → 切片 → CRC32 自检 → 列表 → 拼回 → 解包 → 逐文件哈希；中文路径、空文件、深层目录；数据区损坏与截断检测；路径穿越拒绝；空目录拒绝 |
+| `e2e-archive.mjs` | 64 | ZIP 打包 → 切片 → CRC32 自检 → 列表 → 拼回 → 解包 → 逐文件哈希；中文路径、空文件、深层目录；数据区损坏与截断检测；路径穿越拒绝；空目录拒绝 |
 | `download-concurrency.mjs` | 19 | **下载卷级并发**：声明 `downloadConcurrency=3` 时真并发（在途 get 峰值 = 3）、未声明时严格串行（峰值 = 1）、并发下哈希不符仍中止且不触碰目标目录、续传零次 get、乱序完成但合并顺序正确（逐文件内容比对） |
 | `load-smoke.mjs` | 19 | `apply()` 不抛错、注册 `/sync-shuttle` 前缀路由、重复 apply 单例兜底、`dispose()` 干净、目录结构 |
 | `rpc-smoke.mjs` | 53 | 请求/响应信封、`rpcId` 回显、405/415/400 拒绝、未知端点 404、`settings.get` 不含 token、真实 `connection.test`、配置恢复与下载确认的回归用例 |
@@ -188,7 +190,7 @@ node --preserve-symlinks --preserve-symlinks-main test\baidupan-e2e.mjs         
 | `volume-gap.mjs` | 12 | **卷间间隔归 adapter**：未声明 `volumeGapMs` 时回落配置项（qqmail 行为不变）、声明 `0` 时多卷上传零等待、声明自定义值时以 adapter 而非配置项为准；**容量看护**不因 usedBytes 缺失而静默失效（真实 `runUpload` + 内存假 adapter 端到端） |
 | `bindings.mjs` | 29 | **本机绑定表自愈**：本机文件合法时绝不联网、损坏文件先改名 `.bak-*` 留档、远端恢复失败后可重试（不会永久放弃）、备份失败不回滚本地、项目名严格相等不做归一化 |
 
-**以下三套需要真实凭据（联网，共 86 项）**：
+以下三套**需要真实凭据**（联网，共 86 项），不属于离线回归：
 
 | 脚本 | 项数 | 内容 |
 | --- | --- | --- |
